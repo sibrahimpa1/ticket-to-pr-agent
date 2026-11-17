@@ -1,0 +1,16 @@
+{
+  "allowed_write_paths": ["src/**", "tests/**", "docs/**"],
+  "denied_paths": [".env", ".env.*", "**/secrets*", "**/*.pem"],
+  "protected_paths": [".github/**", "pyproject.toml", "requirements*.txt"],
+  "allowed_commands": ["^(python -m )?pytest( |$)"],
+  "secret_patterns": [
+    "(?i)(api[_-]?key|secret|token|password)\\s*[=:]\\s*['\"][A-Za-z0-9_\\-]{16,}['\"]",
+    "-----BEGIN [A-Z ]*PRIVATE KEY-----"
+  ],
+  "max_files_changed": 5,
+  "max_diff_lines": 200,
+  "max_failed_test_runs": 3,
+  "max_denials": 2,
+  "max_tokens": 120000,
+  "price_per_mtok": {"input": 3.0, "output": 15.0, "note": "example rates for the cost column; set your own"}
+}
