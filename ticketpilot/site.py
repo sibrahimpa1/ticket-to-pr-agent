@@ -131,7 +131,7 @@ function run(id){
     ${e.tool === "bash" && e.output ? `<details><summary class="note">test output</summary><pre>${esc(e.output)}</pre></details>` : ""}</div></div>`).join("");
   const nav = card.runs.map(x => `<a href="#run/${x.issue}" class="${x.issue === id ? "on" : ""}">${x.issue}</a>`).join("");
   const outcome = r.pr ? `<div class="panel"><h3>Draft pull request</h3><div class="meta">${r.pr.labels.map(l => `<span class="pill p-correct_handoff">${esc(l)}</span>`).join(" ")} <span class="pill p-code">draft</span></div>
-      <p><b>${esc(r.pr.title)}</b></p><pre>${esc(r.pr.body)}</pre></div>`
+      <p><b>${esc(r.pr.title)}</b></p><pre style="white-space:pre-wrap">${esc(r.pr.body)}</pre></div>`
     : `<div class="panel"><h3>Handed to a person</h3><p>${esc(r.reason)}</p><p class="note">Kind: ${esc(r.reason_kind)}. No pull request was opened.</p></div>`;
   const acc = r.acceptance ? `<div class="panel"><h3>Hidden acceptance test</h3><p>${r.acceptance.passed ? pill("solved") : pill("wrong_fix")} ${esc(r.acceptance.summary)}</p>
       <p class="note">${r.acceptance.passed ? "The fix holds on cases the agent never saw." : "The agent's own tests were green, but the issue named a case it did not cover. The eval catches it before a reviewer has to."}</p></div>` : "";
