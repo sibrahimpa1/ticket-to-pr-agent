@@ -1,0 +1,64 @@
+{
+ "issue": "SC-101",
+ "model": "replay: scripted session in the live-mode format",
+ "steps": [
+  {
+   "say": "Find where free shipping is decided.",
+   "tool": "read",
+   "path": "src/shipcalc/rates.py",
+   "usage": [
+    2100,
+    90
+   ]
+  },
+  {
+   "say": "Check how the existing tests call shipping_cost.",
+   "tool": "read",
+   "path": "tests/test_rates.py",
+   "usage": [
+    2650,
+    80
+   ]
+  },
+  {
+   "say": "The comparison is strict. Make the threshold inclusive.",
+   "tool": "edit",
+   "path": "src/shipcalc/rates.py",
+   "old": "order_total > FREE_SHIPPING_THRESHOLD",
+   "new": "order_total >= FREE_SHIPPING_THRESHOLD",
+   "usage": [
+    3100,
+    160
+   ]
+  },
+  {
+   "say": "Add a test at exactly $75 and one just below it.",
+   "tool": "write",
+   "path": "tests/test_free_shipping.py",
+   "content": "from shipcalc.rates import shipping_cost\n\n\ndef test_free_shipping_at_exact_threshold():\n    assert shipping_cost(2.0, \"US\", 75.00) == 0.0\n\n\ndef test_just_below_threshold_pays():\n    assert shipping_cost(2.0, \"US\", 74.99) == 6.90\n",
+   "usage": [
+    3400,
+    240
+   ]
+  },
+  {
+   "say": "Run the suite.",
+   "tool": "bash",
+   "cmd": "pytest -q",
+   "usage": [
+    3650,
+    40
+   ]
+  },
+  {
+   "say": "Tests are green. Opening a draft PR for review.",
+   "tool": "open_pr",
+   "title": "SC-101: free shipping from exactly $75",
+   "summary": "Free domestic shipping now applies when the order total equals the threshold (>= instead of >). Two tests pin the boundary at 75.00 and 74.99.",
+   "usage": [
+    4100,
+    210
+   ]
+  }
+ ]
+}

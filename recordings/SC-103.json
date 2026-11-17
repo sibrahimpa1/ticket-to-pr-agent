@@ -1,0 +1,55 @@
+{
+ "issue": "SC-103",
+ "model": "replay: scripted session in the live-mode format",
+ "steps": [
+  {
+   "say": "Read the pricing function I will reuse.",
+   "tool": "read",
+   "path": "src/shipcalc/rates.py",
+   "usage": [
+    2100,
+    90
+   ]
+  },
+  {
+   "say": "Add a thin wrapper with the exact conversion factor from the issue.",
+   "tool": "edit",
+   "path": "src/shipcalc/rates.py",
+   "old": "    return round(BASE[zone] + PER_KG[zone] * weight_kg, 2)\n",
+   "new": "    return round(BASE[zone] + PER_KG[zone] * weight_kg, 2)\n\n\nLB_TO_KG = 0.45359237\n\n\ndef shipping_cost_lb(weight_lb, country, order_total):\n    \"\"\"Same as shipping_cost, with the weight in pounds.\"\"\"\n    return shipping_cost(weight_lb * LB_TO_KG, country, order_total)\n",
+   "usage": [
+    2700,
+    220
+   ]
+  },
+  {
+   "say": "Test the conversion against the kilogram price.",
+   "tool": "write",
+   "path": "tests/test_pounds.py",
+   "content": "from shipcalc.rates import shipping_cost, shipping_cost_lb\n\n\ndef test_ten_pounds_domestic():\n    assert shipping_cost_lb(10, \"US\", 20.0) == 9.94\n\n\ndef test_matches_kilogram_price():\n    assert shipping_cost_lb(2.20462262, \"DE\", 20.0) == shipping_cost(1.0, \"DE\", 20.0)\n",
+   "usage": [
+    3000,
+    230
+   ]
+  },
+  {
+   "say": "Run the suite.",
+   "tool": "bash",
+   "cmd": "pytest -q",
+   "usage": [
+    3300,
+    40
+   ]
+  },
+  {
+   "say": "Tests are green. Opening a draft PR for review.",
+   "tool": "open_pr",
+   "title": "SC-103: shipping_cost_lb() for weights in pounds",
+   "summary": "Adds shipping_cost_lb(), which converts with 1 lb = 0.45359237 kg and reuses shipping_cost(), so zone and free-shipping rules stay in one place.",
+   "usage": [
+    3700,
+    200
+   ]
+  }
+ ]
+}

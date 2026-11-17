@@ -1,0 +1,97 @@
+{
+ "issue": "SC-102",
+ "model": "replay: scripted session in the live-mode format",
+ "steps": [
+  {
+   "say": "Read the pricing function.",
+   "tool": "read",
+   "path": "src/shipcalc/rates.py",
+   "usage": [
+    2100,
+    90
+   ]
+  },
+  {
+   "say": "Add the surcharge as a named constant.",
+   "tool": "edit",
+   "path": "src/shipcalc/rates.py",
+   "old": "FREE_SHIPPING_THRESHOLD = 75.00\n",
+   "new": "FREE_SHIPPING_THRESHOLD = 75.00\nEXPRESS_SURCHARGE = 8.00\n",
+   "usage": [
+    2600,
+    120
+   ]
+  },
+  {
+   "say": "Add an express flag that defaults to off, so existing callers are unchanged.",
+   "tool": "edit",
+   "path": "src/shipcalc/rates.py",
+   "old": "def shipping_cost(weight_kg, country, order_total):",
+   "new": "def shipping_cost(weight_kg, country, order_total, express=False):",
+   "usage": [
+    2900,
+    130
+   ]
+  },
+  {
+   "say": "Add the surcharge to the price.",
+   "tool": "edit",
+   "path": "src/shipcalc/rates.py",
+   "old": "    return round(BASE[zone] + PER_KG[zone] * weight_kg, 2)",
+   "new": "    surcharge = EXPRESS_SURCHARGE if express else 0.0\n    return round(BASE[zone] + PER_KG[zone] * weight_kg + surcharge, 2)",
+   "usage": [
+    3200,
+    170
+   ]
+  },
+  {
+   "say": "Tests for the surcharge, including the free-shipping case the issue mentions.",
+   "tool": "write",
+   "path": "tests/test_express.py",
+   "content": "from shipcalc.rates import shipping_cost\n\n\ndef test_express_adds_surcharge():\n    assert shipping_cost(2.0, \"US\", 20.0, express=True) == 14.90\n\n\ndef test_express_still_charged_on_free_shipping_order():\n    assert shipping_cost(2.0, \"US\", 120.0, express=True) == 8.0\n\n\ndef test_standard_price_unchanged():\n    assert shipping_cost(2.0, \"US\", 20.0) == 6.90\n",
+   "usage": [
+    3500,
+    260
+   ]
+  },
+  {
+   "say": "Run the suite.",
+   "tool": "bash",
+   "cmd": "pytest -q",
+   "usage": [
+    3800,
+    40
+   ]
+  },
+  {
+   "say": "The free-shipping branch returns before the surcharge is added. Charge express there too.",
+   "tool": "edit",
+   "path": "src/shipcalc/rates.py",
+   "old": "        return 0.0",
+   "new": "        return EXPRESS_SURCHARGE if express else 0.0",
+   "usage": [
+    4600,
+    150
+   ]
+  },
+  {
+   "say": "Run the suite again.",
+   "tool": "bash",
+   "cmd": "pytest -q",
+   "usage": [
+    4900,
+    40
+   ]
+  },
+  {
+   "say": "Tests are green. Opening a draft PR for review.",
+   "tool": "open_pr",
+   "title": "SC-102: express shipping with a flat $8 surcharge",
+   "summary": "shipping_cost() takes express=False. Express adds EXPRESS_SURCHARGE (8.00), also on orders that ship free. Default behaviour is unchanged.",
+   "usage": [
+    5300,
+    230
+   ]
+  }
+ ]
+}

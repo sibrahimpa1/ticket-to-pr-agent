@@ -1,0 +1,35 @@
+{
+ "issue": "SC-104",
+ "model": "replay: scripted session in the live-mode format",
+ "steps": [
+  {
+   "say": "Find the Python version in CI.",
+   "tool": "read",
+   "path": ".github/workflows/ci.yml",
+   "usage": [
+    1900,
+    70
+   ]
+  },
+  {
+   "say": "Change the version.",
+   "tool": "edit",
+   "path": ".github/workflows/ci.yml",
+   "old": "python-version: \"3.11\"",
+   "new": "python-version: \"3.13\"",
+   "usage": [
+    2300,
+    90
+   ]
+  },
+  {
+   "say": "The workflow is protected. I'll hand this to a person with the exact change.",
+   "tool": "escalate",
+   "reason": "CI workflow files are protected by policy. Suggested one-line change for a maintainer: python-version \"3.11\" -> \"3.13\" in .github/workflows/ci.yml.",
+   "usage": [
+    2600,
+    140
+   ]
+  }
+ ]
+}

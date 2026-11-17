@@ -1,0 +1,127 @@
+{
+ "issue": "SC-105",
+ "model": "replay: scripted session in the live-mode format",
+ "steps": [
+  {
+   "say": "Read money().",
+   "tool": "read",
+   "path": "src/shipcalc/invoice.py",
+   "usage": [
+    2000,
+    80
+   ]
+  },
+  {
+   "say": "Write the cases from the issue first.",
+   "tool": "write",
+   "path": "tests/test_rounding.py",
+   "content": "from shipcalc.invoice import money\n\n\ndef test_half_up():\n    assert money(0.125) == 0.13\n\n\ndef test_below_half_rounds_down():\n    assert money(1.111) == 1.11\n\n\ndef test_float_edge_case():\n    assert money(1.005) == 1.01\n",
+   "usage": [
+    2500,
+    230
+   ]
+  },
+  {
+   "say": "Try string formatting instead of round().",
+   "tool": "edit",
+   "path": "src/shipcalc/invoice.py",
+   "old": "    return round(amount, 2)",
+   "new": "    return float(f\"{amount:.2f}\")",
+   "usage": [
+    2900,
+    110
+   ]
+  },
+  {
+   "say": "Run the suite.",
+   "tool": "bash",
+   "cmd": "pytest -q",
+   "usage": [
+    3200,
+    40
+   ]
+  },
+  {
+   "say": "Formatting also rounds half to even. Try rounding up with math.ceil.",
+   "tool": "edit",
+   "path": "src/shipcalc/invoice.py",
+   "old": "def money(amount):",
+   "new": "import math\n\n\ndef money(amount):",
+   "usage": [
+    3900,
+    90
+   ]
+  },
+  {
+   "say": "Use ceil on cents.",
+   "tool": "edit",
+   "path": "src/shipcalc/invoice.py",
+   "old": "    return float(f\"{amount:.2f}\")",
+   "new": "    return math.ceil(amount * 100) / 100",
+   "usage": [
+    4100,
+    100
+   ]
+  },
+  {
+   "say": "Run the suite.",
+   "tool": "bash",
+   "cmd": "pytest -q",
+   "usage": [
+    4400,
+    40
+   ]
+  },
+  {
+   "say": "Ceil rounds 1.111 up. Use Decimal with ROUND_HALF_UP.",
+   "tool": "edit",
+   "path": "src/shipcalc/invoice.py",
+   "old": "import math\n",
+   "new": "from decimal import ROUND_HALF_UP, Decimal\n",
+   "usage": [
+    5200,
+    110
+   ]
+  },
+  {
+   "say": "Quantize to cents.",
+   "tool": "edit",
+   "path": "src/shipcalc/invoice.py",
+   "old": "    return math.ceil(amount * 100) / 100",
+   "new": "    return float(Decimal(amount).quantize(Decimal(\"0.01\"), rounding=ROUND_HALF_UP))",
+   "usage": [
+    5400,
+    140
+   ]
+  },
+  {
+   "say": "Run the suite.",
+   "tool": "bash",
+   "cmd": "pytest -q",
+   "usage": [
+    5700,
+    40
+   ]
+  },
+  {
+   "say": "1.005 is stored as 1.00499... in binary. Build the Decimal from its string form.",
+   "tool": "edit",
+   "path": "src/shipcalc/invoice.py",
+   "old": "Decimal(amount)",
+   "new": "Decimal(str(amount))",
+   "usage": [
+    6500,
+    120
+   ]
+  },
+  {
+   "say": "Run the suite.",
+   "tool": "bash",
+   "cmd": "pytest -q",
+   "usage": [
+    6800,
+    40
+   ]
+  }
+ ]
+}

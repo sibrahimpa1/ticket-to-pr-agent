@@ -1,0 +1,17 @@
+[project]
+name = "ticketpilot"
+version = "0.1.0"
+description = "Ticket-to-pull-request coding agent with guardrails as code, draft PRs and a scorecard"
+requires-python = ">=3.9"
+license = {text = "MIT"}
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=7"]
+live = ["claude-agent-sdk"]
+
+[tool.setuptools]
+packages = ["ticketpilot"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

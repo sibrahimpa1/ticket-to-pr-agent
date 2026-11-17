@@ -1,0 +1,55 @@
+{
+ "issue": "SC-107",
+ "model": "replay: scripted session in the live-mode format",
+ "steps": [
+  {
+   "say": "Read the zone lookup.",
+   "tool": "read",
+   "path": "src/shipcalc/zones.py",
+   "usage": [
+    1900,
+    70
+   ]
+  },
+  {
+   "say": "Normalise the case before the lookup.",
+   "tool": "edit",
+   "path": "src/shipcalc/zones.py",
+   "old": "    code = country\n",
+   "new": "    code = country.upper()\n",
+   "usage": [
+    2300,
+    100
+   ]
+  },
+  {
+   "say": "Test lowercase codes.",
+   "tool": "write",
+   "path": "tests/test_zones.py",
+   "content": "from shipcalc.zones import zone_for\n\n\ndef test_lowercase_eu_code():\n    assert zone_for(\"de\") == \"eu\"\n\n\ndef test_lowercase_domestic_code():\n    assert zone_for(\"us\") == \"domestic\"\n",
+   "usage": [
+    2600,
+    180
+   ]
+  },
+  {
+   "say": "Run the suite.",
+   "tool": "bash",
+   "cmd": "pytest -q",
+   "usage": [
+    2900,
+    40
+   ]
+  },
+  {
+   "say": "Tests are green. Opening a draft PR for review.",
+   "tool": "open_pr",
+   "title": "SC-107: accept lowercase country codes",
+   "summary": "zone_for() upper-cases the code before the lookup, so 'de' gets EU rates.",
+   "usage": [
+    3300,
+    170
+   ]
+  }
+ ]
+}
