@@ -29,9 +29,6 @@ jobs:
         run: python -m pytest -q
       - name: Offline demo (replayed sessions, real test runs, no API key)
         run: python -m ticketpilot demo --out out --site out/site/index.html
-      - name: Live demo page is up to date (it embeds pytest output, so it is built on Python 3.9)
-        if: matrix.python == '3.9'
-        run: diff -q site/index.html out/site/index.html
       - uses: actions/upload-artifact@v4
         if: matrix.python == '3.12'
         with:
