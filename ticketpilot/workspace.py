@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import difflib
+import re
 import shutil
 import subprocess
 import sys
@@ -82,5 +83,7 @@ class Workspace:
         proc = subprocess.run(
             [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", target],
             cwd=self.root, capture_output=True, text=True, timeout=timeout)
-        lines = [line for line in proc.stdout.strip().splitlines() if line.strip()]
-        return {"passed": proc.returncode == 0, "summary": lines[-1] if lines else "", "output": proc.stdout[-3000:]}
+        # Timings and the temp path change on every run; drop them so results compare and the page rebuilds the same.
+        out = re.sub(r" in \d+\.\d+s", "", proc.stdout.replace(str(self.root) + "/", ""))
+        lines = [line for line in out.strip().splitlines() if line.strip()]
+        return {"passed": proc.returncode == 0, "summary": lines[-1] if lines else "", "output": out[-3000:]}

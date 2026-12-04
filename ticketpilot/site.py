@@ -9,9 +9,45 @@ SETUP_FILES = ["CLAUDE.md", ".claude/settings.json", ".claude/hooks/guard.py",
                ".claude/skills/ticket-to-pr/SKILL.md", ".claude/agents/reviewer.md", ".claude/agents/test-writer.md"]
 
 
+def svc_payload():
+    """Two days run on the service (ticketpilot/service.py demo_run), for the Monitoring and Admin pages."""
+    from .platform import logs
+    from .service import DEFAULT_SETTINGS, USERS, demo_run, fmt
+    logs.RECENT.clear()
+    svc = demo_run()
+    try:
+        jobs = sorted(svc.jobs.list(limit=500), key=lambda j: j["id"])
+        errs = {}
+        for rec in logs.RECENT:
+            if rec.get("msg") == "job failed" and rec.get("job") not in errs:
+                errs[rec["job"]] = rec.get("error")
+        kinds = {}
+        for j in jobs:
+            k = kinds.setdefault(j["kind"], {"kind": j["kind"], "done": 0, "retried": 0, "deferred": 0})
+            k["done"] += j["status"] == "done"
+            k["retried"] += j["attempts"] > 1
+            k["deferred"] += bool((j["result"] or {}).get("deferred"))
+        notable = [{"id": j["id"], "kind": j["kind"], "what": j["payload"].get("issue"), "attempts": j["attempts"], "error": errs[j["id"]],
+                    "at": fmt(j["created_at"])} for j in jobs if j["id"] in errs]
+        clean = lambda r: dict({k: v for k, v in r.items() if not k.startswith("_") and k not in ("diff", "pr_text")}, status=r.get("_status"))  # noqa: E731
+        runs = sorted((clean(r) for r in svc.s.list("runs")), key=lambda r: (r["day"], r["at"], r["id"]))
+        return {"users": USERS, "board": svc.board(), "runs": runs, "prs": sorted((clean(p) for p in svc.s.list("prs")), key=lambda p: p["issue"]),
+                "handoffs": sorted((clean(h) for h in svc.s.list("handoffs")), key=lambda h: h["issue"]),
+                "rechecks": sorted((clean(r) for r in svc.s.list("rechecks")), key=lambda r: (r["at"], r["issue"])), "merges": svc.merges,
+                "deferred": [{"issue": e["target"], "at": fmt(e["at"]), **e["detail"]} for e in reversed(svc.audit.entries(limit=500)) if e["action"] == "run.deferred"],
+                "budget": DEFAULT_SETTINGS["daily_budget"], "counts": svc.jobs.counts(), "kinds": list(kinds.values()), "notable": notable,
+                "roles": svc.roles.matrix(), "integrations": svc.integrations(), "verify": svc.audit.verify(),
+                "audit": [{"at": fmt(e["at"]), "actor": e["actor"], "action": e["action"], "target": e.get("target"), "detail": e.get("detail"),
+                           "hash": e["hash"][:10]} for e in svc.audit.entries(limit=500)],
+                "settings": {k: svc.s.setting(k) for k in DEFAULT_SETTINGS},
+                "logs": [{k: v for k, v in rec.items() if k != "ts"} for rec in list(logs.RECENT)]}
+    finally:
+        svc.close()
+
+
 def build(card: dict, out: Path, root: Path = ROOT) -> Path:
     setup = {f: (root / "team-setup" / f).read_text() for f in SETUP_FILES}
-    data = json.dumps({"card": card, "setup": setup}).replace("</", "<\\/")
+    data = json.dumps({"card": card, "setup": setup, "svc": svc_payload()}).replace("</", "<\\/")
     html = TEMPLATE.replace("/*__DATA__*/null", data)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(html)
@@ -23,7 +59,7 @@ TEMPLATE = r"""<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Ticket to PR agent: demo</title>
+<title>Patchbay: issues to reviewed draft PRs</title>
 <style>
 :root{--bg:#f6f5f1;--panel:#fff;--ink:#17171b;--muted:#6b6960;--line:#e6e3da;--accent:#4f46e5;--accent-soft:#eef0ff;
 --ok:#15803d;--ok-soft:#e8f6ec;--warn:#b45309;--warn-soft:#fdf3e2;--bad:#b91c1c;--bad-soft:#fdecec;--code:#f3f2ee}
@@ -72,14 +108,25 @@ code{font:13px ui-monospace,Menlo,monospace;background:var(--code);padding:1px 5
 .note{font-size:13px;color:var(--muted)}
 .flow{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0 4px}.flow span{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:8px 12px;font-size:13.5px}
 .flow i{font-style:normal;color:var(--muted);align-self:center}
+.prrow{padding:12px 0;border-top:1px solid var(--line)}.prrow:first-of-type{border-top:0}.prh{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:8px}
+.track{display:flex;gap:6px;flex-wrap:wrap}.tstep{background:#faf9f6;border:1px solid var(--line);border-radius:9px;padding:6px 9px;font-size:12.5px;max-width:260px}
+.tstep span{display:block;font:600 11px ui-monospace,Menlo,monospace;color:var(--muted)}.tstep code{display:block;margin-top:3px;font-size:11px;background:none;padding:0;color:var(--muted)}
+.tstep.ok{border-color:#bfe3c9;background:var(--ok-soft)}.tstep.bad{border-color:#f3c4c4;background:var(--bad-soft)}
+.mrow{padding:9px 0;border-top:1px solid var(--line)}.mrow:first-of-type{border-top:0}
+.bday{margin:10px 0}.bar{position:relative;display:flex;height:26px;background:#f1efe9;border-radius:7px;margin-top:4px}
+.bar i{display:flex;align-items:center;justify-content:center;height:100%;font:600 11px ui-monospace,Menlo,monospace;color:#fff;border-right:2px solid #fff}
+.bar i.g,.leg2 i.g{background:var(--accent)}.bar i.w,.leg2 i.w{background:#b9b4a6}
+.bar s{position:absolute;top:-4px;bottom:-4px;width:0;border-left:2px dashed var(--bad)}
+.leg2{display:flex;gap:14px;font-size:12.5px;color:var(--muted);margin-top:8px}.leg2 i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:5px}.leg2 s{display:inline-block;height:10px;border-left:2px dashed var(--bad);margin-right:5px}
+.arow{display:grid;grid-template-columns:120px 150px minmax(0,1fr) 100px;gap:10px;padding:7px 0;border-top:1px solid var(--line);font-size:13.5px}
 @media (max-width:900px){.kpis{grid-template-columns:repeat(2,1fr)}.cols,.grid2,.legend{grid-template-columns:1fr}main{padding:18px 16px 40px}header{padding:12px 16px}}
 </style>
 </head>
 <body>
 <div class="banner">Demo on synthetic data: a made-up repo and issues, replayed agent sessions, real test runs</div>
 <header>
-  <div class="brand">Ticket to PR agent<small>Claude Code for your dev team, with guardrails and review</small></div>
-  <nav id="nav"><a href="#board">Board</a><a href="#scorecard">Scorecard</a><a href="#setup">Team setup</a><a href="#policy">Guardrails</a></nav>
+  <div class="brand">Patchbay<small>Issues to reviewed draft PRs, with guardrails, a budget and review</small></div>
+  <nav id="nav"><a href="#board">Board</a><a href="#scorecard">Scorecard</a><a href="#setup">Team setup</a><a href="#policy">Guardrails</a><a href="#monitor">Monitoring</a><a href="#admin">Admin</a></nav>
 </header>
 <main id="app"></main>
 <script>
@@ -173,10 +220,59 @@ function policy(){
   <div><div class="target">${esc(target(e))}</div><div class="res"><span class="pill p-${e.decision}">${e.decision === "code" ? "stop rule" : esc(e.decision)}</span> ${esc(e.result)}</div></div></div>`).join("")}</div></div>`;
 }
 
+const V = DATA.svc, U = V.users;
+const who = u => U[u] ? U[u].name : u;
+const ST = {checking:["checking","p-code"], ready:["ready for review","p-correct_handoff"], approved:["approved","p-solved"], merged:["merged","p-solved"],
+  needs_changes:["needs changes","p-wrong_fix"], needs_rebase:["needs rebase","p-missed"]};
+const st = s => { const x = ST[s] || [s, "p-code"]; return `<span class="pill ${x[1]}">${esc(x[0])}</span>`; };
+const stepCls = w => /merged/.test(w) ? "ok" : /approved/.test(w) ? "ok" : /failed|no longer|fails/.test(w) ? "bad" : /passed|applies/.test(w) ? "ok" : "";
+
+function monitor(){
+  const m2 = x => "$" + Number(x).toFixed(2);
+  const merged = V.prs.filter(p => p.status === "merged"), redone = V.rechecks.filter(r => r.result === "conflict");
+  const spend = V.runs.reduce((a, r) => a + r.cost, 0), days = [...new Set(V.runs.map(r => r.day))];
+  const k = [[merged.length, "PRs merged by the tech lead; the agent can't merge"], [V.rechecks.length, `re-checks after merges, ${redone.length} redone by the agent on the new main`],
+    [V.deferred.length, "runs that waited for the next day's model budget"], [V.handoffs.length, "handed to a person with the reason, all taken"],
+    [m2(spend), `model spend over ${days.length} days, budget ${m2(V.budget)} a day`]];
+  let h = `<h1>Delivery desk</h1><p class="lede">Two days of the service with the agent on a real queue. Issues arrive by webhook, runs wait for the daily model budget, every draft PR passes a hidden acceptance test before anyone reviews it, and each merge re-checks the PRs still open on the same files.</p>
+  <div class="kpis">${k.map(x => `<div class="kpi"><b>${esc(x[0])}</b><span>${esc(x[1])}</span></div>`).join("")}</div>`;
+  h += `<div class="panel"><h3>Pull requests, from draft to merge</h3>${V.prs.map(p => `<div class="prrow"><div class="prh"><span class="target">#${p.number} ${esc(p.branch)}</span> <b>${esc(p.title)}</b> ${st(p.status)}</div>
+    <div class="track">${p.history.map(e => `<div class="tstep ${stepCls(e.what)}"><span>${esc(e.at)}</span>${esc(e.what)}<code>${esc(e.base)}</code></div>`).join("")}</div></div>`).join("")}</div>`;
+  const maxDay = Math.max(V.budget, ...days.map(d => V.runs.filter(r => r.day === d).reduce((a, r) => a + r.cost, 0)));
+  h += `<div class="grid2" style="grid-template-columns:minmax(0,1fr) minmax(0,1fr)"><div class="panel"><h3>Main branch</h3>${V.merges.map(m => {
+      const rc = V.rechecks.filter(r => r.main === m.to);
+      return `<div class="mrow"><div><span class="note">${esc(m.at)}</span> <b>${esc(m.issue)}</b> merged <code>${esc(m.from)}</code> → <code>${esc(m.to)}</code></div>
+      ${rc.map(r => `<div class="res">↳ ${esc(r.issue)} re-checked: ${r.result === "conflict" ? '<span class="pill p-missed">no longer applies</span> the agent redid it on the new main' : r.result === "ok" ? '<span class="pill p-solved">applies, tests pass</span>' : '<span class="pill p-wrong_fix">breaks</span>'}</div>`).join("") || '<div class="res note">No open PR touched the same files.</div>'}</div>`; }).join("")}
+    <p class="note" style="margin:10px 0 0">A PR is merged only if it was checked against the current main. Dana's second merge on Tuesday was refused until the re-check had run.</p></div>
+    <div class="panel"><h3>Model spend by day</h3>${days.map(d => { const rs = V.runs.filter(r => r.day === d), tot = rs.reduce((a, r) => a + r.cost, 0);
+      return `<div class="bday"><div class="note">${esc(rs[0].at.split(" ").slice(0, 3).join(" "))} · ${m2(tot)}</div><div class="bar">${rs.map(r => `<i class="${r.outcome === "draft_pr" ? "g" : "w"}" style="width:${(r.cost / maxDay * 100).toFixed(2)}%" title="${esc(r.id)} ${m2(r.cost)}">${r.cost / maxDay > .09 ? esc(r.issue.slice(3)) : ""}</i>`).join("")}<s style="left:${(V.budget / maxDay * 100).toFixed(2)}%"></s></div></div>`; }).join("")}
+    <div class="leg2"><span><i class="g"></i>run ended in a draft PR</span><span><i class="w"></i>handed to a person</span><span><s></s>daily budget</span></div>
+    <h3 style="margin-top:14px">Waited for the budget</h3>${V.deferred.map(x => `<div class="res"><b>${esc(x.issue)}</b> <span class="note">${esc(x.at)}: ${m2(x.spent)} spent of ${m2(x.budget)}, ran ${esc(x.until)}</span></div>`).join("")}</div></div>`;
+  h += `<div class="panel"><h3>Hand-offs</h3><table><thead><tr><th>Issue</th><th>Why</th><th>Taken by</th><th>Note</th></tr></thead><tbody>${V.handoffs.map(x => `<tr><td><a href="#run/${x.issue}">${x.issue}</a><div class="note">${esc(x.kind)}</div></td><td>${esc(x.reason)}</td><td style="white-space:nowrap">${esc(who(x.taken_by))}<div class="note">${esc(x.taken_at || "")}</div></td><td class="note">${esc(x.note)}</td></tr>`).join("")}</tbody></table></div>`;
+  return h;
+}
+
+function admin(){
+  const R = V.roles, refusals = V.audit.filter(e => e.action === "refused").length;
+  const k = [[V.counts.done || 0, "jobs done"], [V.notable.length, "recovered after a failure"], [V.kinds.reduce((a, x) => a + x.deferred, 0), "runs deferred by budget"], [refusals, "refused by role"], [V.verify.ok ? "intact" : "broken", "audit chain"]];
+  let h = `<h1>Admin</h1><p class="lede">Every agent run, draft PR, acceptance test, merge, re-check and notice is a background job with an idempotency key. Failures retry with backoff; a job that can never succeed waits in the error queue for an admin. Every action, and every refusal, is in a hash-chained audit log.</p>
+  <div class="kpis">${k.map((x, i) => `<div class="kpi"><b${i === 4 ? ` style="color:var(--${V.verify.ok ? "ok" : "bad"})"` : ""}>${esc(x[0])}</b><span>${esc(x[1])}</span></div>`).join("")}</div>
+  <div class="grid2" style="grid-template-columns:minmax(0,1fr) minmax(0,1fr)"><div><div class="panel"><h3>Jobs</h3><table><thead><tr><th>Kind</th><th class="num">Done</th><th class="num">Retried</th></tr></thead><tbody>${V.kinds.map(x => `<tr><td><code>${esc(x.kind)}</code></td><td class="num">${x.done}</td><td class="num">${x.retried || "·"}</td></tr>`).join("")}</tbody></table>
+  <h3 style="margin-top:16px">Failures</h3>${V.notable.map(j => `<div class="res"><code>#${j.id} ${esc(j.kind)} ${esc(j.what || "")}</code> <span class="pill p-solved">done on attempt ${j.attempts}</span><div class="note">${esc(j.at)}: ${esc(j.error)}. Retried after 5 minutes with the same key, so there is one PR.</div></div>`).join("")}</div>
+  <div class="panel"><h3>Settings</h3><dl class="kv">${Object.entries(V.settings).map(([a, b]) => `<dt><code>${esc(a)}</code></dt><dd>${esc(b)}</dd>`).join("")}</dl></div></div>
+  <div><div class="panel"><h3>Who may do what</h3><table><thead><tr><th>Permission</th>${R.roles.map(r => `<th class="num">${esc(r)}</th>`).join("")}</tr></thead><tbody>${Object.keys(R.actions).map(a => `<tr><td><code>${esc(a)}</code></td>${R.actions[a].map(x => `<td class="num">${x ? '<span style="color:var(--ok)">●</span>' : '<span class="note">·</span>'}</td>`).join("")}</tr>`).join("")}</tbody></table>
+  <p class="note">The agent has no role: it proposes, opens drafts and redoes conflicts, and cannot approve or merge.</p></div>
+  <div class="panel"><h3>Integrations</h3><table><tbody>${V.integrations.map(a => `<tr><td><b>${esc(a.name)}</b></td><td><span class="pill p-correct_handoff">${esc(a.mode)}</span></td><td class="num">${a.calls}</td><td class="note"><code>${esc(a.env.join(" "))}</code></td></tr>`).join("")}</tbody></table></div></div></div>
+  <div class="panel"><h3>Audit log, newest first</h3>${V.audit.slice(0, 14).map(e => { const d = e.detail || {}, x = d.why || d.summary || d.note || (d.until ? "until " + d.until : "") || (d.main ? "main " + d.main : "") || (d.to != null ? JSON.stringify(d.to) : "");
+    return `<div class="arow"><span class="note">${esc(e.at)}</span><b style="${e.action === "refused" ? "color:var(--bad)" : ""}">${esc(e.action)}</b><span>${esc(who(e.actor))} <span class="note">${esc(e.target || "")}</span>${x ? `<div class="note">${esc(String(x).slice(0, 120))}</div>` : ""}</span><code>${esc(e.hash)}</code></div>`; }).join("")}</div>
+  <div class="panel"><h3>Structured logs</h3><pre>${V.logs.slice(-14).map(l => esc(JSON.stringify(l))).join("\n")}</pre></div>`;
+  return h;
+}
+
 function render(){
   const h = decodeURIComponent(location.hash.slice(1)) || "board";
   const [view, ...rest] = h.split("/"); const arg = rest.join("/");
-  const views = {board, scorecard, policy, run: () => run(arg), setup: () => setup(arg)};
+  const views = {board, scorecard, policy, monitor, admin, run: () => run(arg), setup: () => setup(arg)};
   document.getElementById("app").innerHTML = (views[view] || board)();
   document.querySelectorAll("#nav a").forEach(a => a.classList.toggle("on", a.getAttribute("href") === "#" + view || (view === "run" && a.getAttribute("href") === "#board")));
   window.scrollTo(0, 0);

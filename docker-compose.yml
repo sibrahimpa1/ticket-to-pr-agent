@@ -1,0 +1,8 @@
+services:
+  patchbay:
+    build: .
+    ports: ["8012:8000"]
+    env_file: [.env]
+    environment:
+      PATCHBAY_DB: /app/var/service.db
+    volumes: ["./var:/app/var"]

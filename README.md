@@ -1,4 +1,4 @@
-# Ticket to PR agent
+# Patchbay: a ticket-to-PR coding agent with guardrails and review
 
 A coding agent for a dev team: it picks up a labelled issue, reads the repo, writes the change
 with tests and asks for a **draft** pull request. The model only proposes tool calls. Code
@@ -79,6 +79,37 @@ outcomes are not scripted: the policy, the test runs and the acceptance tests de
 
 ![One run, step by step](docs/screenshots/run.png)
 
+## The service
+
+The scorecard is one evaluation; a team's queue runs every day. The service runs the agent on that queue (`ticketpilot/service.py`, FastAPI in `ticketpilot/api.py`, SQLite through `ticketpilot/platform`):
+
+- **Issues from a webhook.** GitHub calls the service when an issue gets the `agent-ok` label. The delivery id is the idempotency key, so a redelivered webhook never starts a second run.
+- **A daily model budget.** Before each run, the day's spend plus the run's estimate is checked against the budget. A run that doesn't fit waits for the next morning instead of failing; the engineering manager sets the budget.
+- **Draft PRs as jobs.** A green run opens a draft PR through its own job. The branch name is the key, so a GitHub timeout retries without a second PR.
+- **An acceptance gate before review.** The hidden acceptance test runs against every PR. One that fails it is labelled, commented and handed to a person, and it can't be approved.
+- **Merge on the current main only.** A developer approves; only the tech lead merges, and only a PR that was checked against the current main. The agent can never approve or merge.
+- **Re-checks after every merge.** Each open PR that touches the same files is checked on the new main: the diff must apply cleanly, and the tests and the acceptance test must still pass. A PR that no longer applies is redone by the agent on the new main and checked again.
+- **Hand-offs with the reason.** A run that ends without a PR goes to the tech lead with why (a protected file, the test limit, a secret), and someone takes it with a note.
+- **Roles and audit.** Tech lead, developer, engineering manager and admin. Every action and every refusal is written to a hash-chained audit log. Jobs, errors (retry or drop), settings and structured JSON logs are in the admin view and the API.
+- **Adapters.** GitHub, Claude and Slack are interfaces with a mock (for the demo, tests and failure drills) and a live client that reads its credentials from the environment.
+
+The demo days (`demo_run`): on Mon 7 Dec at 09:00 the tech lead labels seven issues; GitHub redelivers one webhook, which starts nothing. Runs go one by one against a $0.40 daily budget, and the last two wait for Tuesday 07:00. GitHub times out once opening the express PR and the job retries on the same branch. A developer approves the free-shipping fix and is refused the merge; the tech lead merges it at 14:00. The two open PRs on the same file no longer apply, so the agent redoes them on the new main (on Tuesday, after the budget resets). On Tuesday the lowercase-country PR is green but fails its hidden acceptance test and goes to a person. The tech lead merges the pounds PR, is refused merging express until it is re-checked on the newer main, and merges it once the agent has redone it. The hand-offs are taken, and the engineering manager raises the budget.
+
+```bash
+docker compose up --build                     # the API on http://localhost:8012, data in ./var
+curl -H "X-User: dana" localhost:8012/api/board
+```
+
+| Endpoint | Who |
+|---|---|
+| `GET /api/board`, `/api/runs`, `/api/prs`, `/api/handoffs`, `/api/rechecks`, `/api/budget` | everyone |
+| `POST /api/webhooks/github` | GitHub (signed with `GITHUB_WEBHOOK_SECRET`) |
+| `POST /api/issues/{id}/run`, `/api/prs/{id}/approve`, `/api/handoffs/{id}/take` | tech lead, developer |
+| `POST /api/prs/{id}/merge` | tech lead |
+| `PUT /api/settings/daily_budget` | engineering manager, admin |
+| `POST /api/errors/{job}/retry`, `/drop`, `PUT /api/settings/{key}` | admin |
+| `GET /api/jobs`, `/api/errors`, `/api/audit`, `/api/logs`, `/api/health` | everyone (health needs no user) |
+
 ## Team setup for Claude Code
 
 `team-setup/` is meant to be copied into a team's repo:
@@ -116,7 +147,7 @@ outcomes are not scripted: the policy, the test runs and the acceptance tests de
 ## Layout
 
 ```
-ticketpilot/      agent loop, policy, workspace, PR text, scorecard, live mode, site builder, CLI
+ticketpilot/      agent loop, policy, workspace, PR text, scorecard, live mode, service and API, site builder, CLI
 policy.json       the guardrails
 sample_repo/      synthetic shipcalc library with its own tests
 issues/           seven seeded issues with the expected outcome
