@@ -142,6 +142,22 @@ def test_main_and_open_prs_survive_a_restart(tmp_path):
     again.close()
 
 
+def test_a_merge_by_the_worker_process_is_seen_by_the_api_process(tmp_path):
+    db = str(tmp_path / "s.db")
+    clock = [float(T0)]
+    api, _, _ = fresh(db, clock)
+    worker, _, until = fresh(db, clock)
+    api.issue_labelled("SC-101", "agent-ok", "d1")
+    until(at(7, 9))
+    api.approve("kofi", "SC-101")
+    api.merge("dana", "SC-101")
+    until(at(7, 9, 30))
+    assert worker.main_sha() != api.main_sha()  # the API's copy is behind until it syncs
+    assert api.sync_main() == worker.main_sha()
+    api.close()
+    worker.close()
+
+
 def test_a_journal_that_does_not_replay_is_refused(tmp_path):
     db = str(tmp_path / "s.db")
     svc, clock, until = fresh(db)

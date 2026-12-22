@@ -6,3 +6,12 @@ services:
     environment:
       PATCHBAY_DB: /app/var/service.db
     volumes: ["./var:/app/var"]
+  # runs due jobs (agent runs, PRs, acceptance tests, merges, re-checks, webhooks) and the weekly digest
+  worker:
+    build: .
+    command: ["python", "-m", "ticketpilot", "worker", "--interval", "5"]
+    env_file: [.env]
+    environment:
+      PATCHBAY_DB: /app/var/service.db
+    volumes: ["./var:/app/var"]
+    depends_on: [patchbay]

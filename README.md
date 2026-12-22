@@ -3,27 +3,33 @@
 A coding agent for a dev team: it picks up a labelled issue, reads the repo, writes the change
 with tests and asks for a **draft** pull request. The model only proposes tool calls. Code
 decides what it may read or write, which commands it may run, when it must stop and whether a
-PR may open at all. A scorecard then checks every ticket with a hidden acceptance test and
-shows which tickets the agent solved, what it cost and where a person had to step in. The same
-rules ship as a Claude Code team setup (CLAUDE.md, permissions, a guard hook, a skill and two
-subagents), so developers who use Claude Code by hand work under the same guardrails.
+PR may open at all. Before any model money is spent, triage in code decides whether the ticket
+should reach the agent at all. A hidden acceptance test checks every PR, and only the tech lead
+merges, on the current main. Guardrail changes are replayed against every recorded session
+before they go live. The same rules ship as a Claude Code team setup (CLAUDE.md, permissions, a
+guard hook, a skill and two subagents), so developers who use Claude Code by hand work under the
+same guardrails.
 
 **Live demo: https://sibrahimpa1.github.io/ticket-to-pr-agent/**
 
-Open-source MVP on synthetic data: a made-up `shipcalc` library and seven seeded issues. No client code.
+Open-source MVP on synthetic data: a made-up `shipcalc` library and seeded issues. No client code.
 
-![Board](docs/screenshots/board.png)
+![The patch bay: every ticket by gate, scrubbable over the demo week](docs/screenshots/bay.png)
 
 ## Run it
 
 ```bash
 pip install pytest
+pip install -r requirements.txt
 python -m ticketpilot demo        # replays all seven tickets, runs the real tests, prints the scorecard
 python -m ticketpilot run SC-105  # one ticket, step by step
+python -m ticketpilot eval        # triage eval on held-back issues with planted traps
 python -m pytest -q               # the test suite
 ```
 
-The demo needs no API key. It writes `out/scorecard.json` and rebuilds `site/index.html`.
+The demo needs no API key. It writes `out/scorecard.json` and rebuilds `site/index.html`. If the
+test runner itself can't run (pytest missing), the demo stops and says so instead of scoring the
+agent on a broken environment.
 
 Live mode runs the model for real through the Claude Agent SDK:
 
@@ -81,34 +87,86 @@ outcomes are not scripted: the policy, the test runs and the acceptance tests de
 
 ## The service
 
-The scorecard is one evaluation; a team's queue runs every day. The service runs the agent on that queue (`ticketpilot/service.py`, FastAPI in `ticketpilot/api.py`, SQLite through `ticketpilot/platform`):
+The scorecard is one evaluation; a team's queue runs every day. The service runs the agent on that queue (`ticketpilot/service.py`, FastAPI in `ticketpilot/api.py`, SQLite through `ticketpilot/platform`, a worker process for the jobs):
 
-- **Issues from a webhook.** GitHub calls the service when an issue gets the `agent-ok` label. The delivery id is the idempotency key, so a redelivered webhook never starts a second run.
-- **A daily model budget.** Before each run, the day's spend plus the run's estimate is checked against the budget. A run that doesn't fit waits for the next morning instead of failing; the engineering manager sets the budget.
-- **Draft PRs as jobs.** A green run opens a draft PR through its own job. The branch name is the key, so a GitHub timeout retries without a second PR.
-- **An acceptance gate before review.** The hidden acceptance test runs against every PR. One that fails it is labelled, commented and handed to a person, and it can't be approved.
-- **Merge on the current main only.** A developer approves; only the tech lead merges, and only a PR that was checked against the current main. The agent can never approve or merge.
-- **Re-checks after every merge.** Each open PR that touches the same files is checked on the new main: the diff must apply cleanly, and the tests and the acceptance test must still pass. A PR that no longer applies is redone by the agent on the new main and checked again.
-- **Hand-offs with the reason.** A run that ends without a PR goes to the tech lead with why (a protected file, the test limit, a secret), and someone takes it with a note.
-- **Roles and audit.** Tech lead, developer, engineering manager and admin. Every action and every refusal is written to a hash-chained audit log. Jobs, errors (retry or drop), settings and structured JSON logs are in the admin view and the API.
-- **Adapters.** GitHub, Claude and Slack are interfaces with a mock (for the demo, tests and failure drills) and a live client that reads its credentials from the environment.
+- **Issues from GitHub.**
+  - `issues` webhooks are verified with `X-Hub-Signature-256`, and unsigned deliveries are refused unless demo mode is on.
+  - The issue's title, body and labels are stored. `X-GitHub-Delivery` is handled once, so a redelivery starts nothing.
+- **Triage before any spend** (`ticketpilot/triage.py`). Code reads the issue against the live policy:
+  - Work that can only be done on a protected or secret path (CI workflows, dependency files, `.env`, keys), or that is too large for one change, goes to the tech lead at once, with the rule it would hit.
+  - An issue with no expected result gets a question on GitHub and a `needs-info` label. The reporter's edit re-runs triage.
+  - Everything else runs, budgeted on the mean cost of past runs with the same labels.
+  - An eval of held-back issues with planted traps (`tokenize` is not a token, a company `secretary` is not a secret) checks the rules.
+- **A daily model budget.** A run that doesn't fit today's budget waits for the next morning instead of failing. The engineering manager sets the budget.
+- **A test runner that can't run is not the agent's fault.** pytest missing, crashed or timed out raises `RunnerUnavailable`, and the job retries with backoff. A failing test or a syntax error the agent wrote still counts against it.
+- **Draft PRs as jobs.** The branch name is the key, so a GitHub timeout retries without opening a second PR.
+- **An acceptance gate before review.** A PR that fails its hidden acceptance test is labelled, commented on and handed to a person, and it can't be approved.
+- **Merge on the current main only.**
+  - A developer approves, and only the tech lead merges. Both actions take `If-Match`, so a stale screen gets 412.
+  - Main is a journal of merged diffs in the database, replayed hash by hash on start and synced between the API and the worker. A restart keeps main, the PR bases and the re-checks.
+- **Re-checks after every merge.** Each open PR touching the same files is checked on the new main. One that no longer applies is redone by the agent.
+- **Policy lab** (`ticketpilot/lab.py`). Guardrails are versioned.
+  - A change is checked against a floor. `.env` and keys stay unreadable, only pytest may run, and limits stay in range.
+  - The change is then previewed: every recorded session is replayed under it with the real loop, the real tests and the acceptance tests. The preview shows which verdicts flip, the cost, and which issues triage would route differently.
+  - The tech lead applies exactly that preview with its token. A token from an older version is refused, and a rollback makes a new version.
+- **Weekly digest.** On Monday morning the worker posts the week to Slack and the webhook:
+  - what merged;
+  - what the acceptance tests caught;
+  - why tickets went to people;
+  - what triage saved;
+  - the spend.
+- **Outgoing webhooks** for `pr.ready`, `pr.merged`, `handoff.opened`, `issue.needs_info`, `policy.applied` and `digest.weekly`.
+  - Each is signed with `X-Patchbay-Signature: t=…,v1=HMAC("t.body")` so the receiver can refuse old or forged posts.
+  - Each is sent once and retried with backoff.
+- **Roles, keys and audit.**
+  - Roles: tech lead, developer, engineering manager and admin.
+  - API keys (`pb_…`) are shown once, stored hashed, revocable and rate limited per key.
+  - Settings have types and ranges.
+  - Migrations are numbered.
+  - Every action and refusal goes into a hash-chained audit log.
+  - Runs are paged and searchable, with CSV exports of runs, PRs, hand-offs, triage and the audit log.
+- **Adapters.** GitHub, Claude, Slack and the webhook endpoint are interfaces with a mock (for the demo, tests and failure drills) and a live client that reads its credentials from the environment.
 
-The demo days (`demo_run`): on Mon 7 Dec at 09:00 the tech lead labels seven issues; GitHub redelivers one webhook, which starts nothing. Runs go one by one against a $0.40 daily budget, and the last two wait for Tuesday 07:00. GitHub times out once opening the express PR and the job retries on the same branch. A developer approves the free-shipping fix and is refused the merge; the tech lead merges it at 14:00. The two open PRs on the same file no longer apply, so the agent redoes them on the new main (on Tuesday, after the budget resets). On Tuesday the lowercase-country PR is green but fails its hidden acceptance test and goes to a person. The tech lead merges the pounds PR, is refused merging express until it is re-checked on the newer main, and merges it once the agent has redone it. The hand-offs are taken, and the engineering manager raises the budget.
+The demo week (`demo_run`, Mon 7 to Mon 14 Dec):
+
+1. **Mon 09:00.** Dana labels seven issues and GitHub redelivers one webhook, which starts nothing.
+2. **Triage.** It hands the CI ticket and the `.env` ticket to Dana before any run.
+3. **Budget.** The other five runs go against a $0.40 budget. SC-107 waits for Tuesday, and GitHub times out once opening the express PR.
+4. **New issues from GitHub.**
+   - A reporter opens SC-108, *Shipping is wrong sometimes*, and gets a question instead of a run.
+   - SC-109 asks to pin a dependency and goes to a person.
+5. **First merge.** Kofi approves the free-shipping fix and is refused the merge. Dana merges it at 14:00.
+6. **Re-checks.** The two PRs on the same file no longer apply and wait for Tuesday's budget to be redone.
+7. **Tue 07:00.** The first run hits a runner image without pytest. It retries five minutes later and isn't counted against the agent.
+8. **Acceptance.** SC-107 passes its own tests and fails the hidden acceptance test.
+9. **Tuesday merges.** Dana merges the pounds and express PRs. One merge is refused until the re-check has run on the new main.
+10. **Policy lab.**
+    - Ari's change to let the agent read `.env` is refused by the floor.
+    - Ari's preview of making CI writable shows SC-104 moving from hand-off to run. Ari can't apply it, and Dana's attempt is refused once v2 is live.
+    - Dana previews "stop after 2 failed test runs": no right call is lost and SC-105 is cheaper. She applies it as v2.
+11. **Mon 14 Dec 08:00.** The weekly digest goes out.
 
 ```bash
-docker compose up --build                     # the API on http://localhost:8012, data in ./var
-curl -H "X-User: dana" localhost:8012/api/board
+cp .env.example .env              # set PATCHBAY_BOOTSTRAP_KEY=pb_... (20+ characters) and GITHUB_WEBHOOK_SECRET
+docker compose up --build         # the API on http://localhost:8012 and the worker, data in ./var
+curl -H "Authorization: Bearer $PATCHBAY_BOOTSTRAP_KEY" localhost:8012/api/board
 ```
 
 | Endpoint | Who |
 |---|---|
-| `GET /api/board`, `/api/runs`, `/api/prs`, `/api/handoffs`, `/api/rechecks`, `/api/budget` | everyone |
-| `POST /api/webhooks/github` | GitHub (signed with `GITHUB_WEBHOOK_SECRET`) |
-| `POST /api/issues/{id}/run`, `/api/prs/{id}/approve`, `/api/handoffs/{id}/take` | tech lead, developer |
-| `POST /api/prs/{id}/merge` | tech lead |
+| `POST /api/webhooks/github` | GitHub (`X-Hub-Signature-256`, `X-GitHub-Delivery`) |
+| `GET /api/board`, `/api/issues`, `/api/triage`, `/api/runs?q=&outcome=&issue=&offset=&limit=`, `/api/prs`, `/api/prs/{id}` (ETag), `/api/handoffs`, `/api/rechecks`, `/api/merges`, `/api/budget`, `/api/digest`, `/api/policy` | everyone |
+| `POST /api/issues/{id}/run`, `/api/prs/{id}/approve` (If-Match), `/api/handoffs/{id}/take` (If-Match) | tech lead, developer |
+| `POST /api/prs/{id}/merge` (If-Match), `/api/policy/apply {token}`, `/api/policy/rollback {version}` | tech lead |
+| `POST /api/policy/preview {changes, note}` | tech lead, admin |
 | `PUT /api/settings/daily_budget` | engineering manager, admin |
-| `POST /api/errors/{job}/retry`, `/drop`, `PUT /api/settings/{key}` | admin |
-| `GET /api/jobs`, `/api/errors`, `/api/audit`, `/api/logs`, `/api/health` | everyone (health needs no user) |
+| `POST /api/errors/{job}/retry`, `/drop`, `PUT /api/settings/{key}`, `GET/POST/DELETE /api/keys`, `POST /api/worker/run` | admin |
+| `GET /api/export/{runs,prs,handoffs,triage,audit}.csv`, `/api/jobs`, `/api/errors`, `/api/audit?action=&offset=`, `/api/logs` | everyone |
+| `GET /api/health` | no key needed |
+
+Every call except the webhook and health needs `Authorization: Bearer pb_...`. `X-User` is accepted only with `PATCHBAY_TRUST_X_USER=1`, for local development behind your own SSO proxy.
+
+![Policy lab: a guardrail change replayed before it goes live](docs/screenshots/lab.png)
 
 ## Team setup for Claude Code
 
@@ -122,7 +180,7 @@ curl -H "X-User: dana" localhost:8012/api/board
 - `.claude/skills/ticket-to-pr/SKILL.md`: the workflow from issue to draft PR, including when to stop.
 - `.claude/agents/reviewer.md` and `test-writer.md`: two subagents with narrow tool lists.
 
-![Scorecard](docs/screenshots/scorecard.png)
+![Triage: decided before any model spend](docs/screenshots/triage.png)
 
 ## Design choices
 
@@ -134,6 +192,13 @@ curl -H "X-User: dana" localhost:8012/api/board
   the issue. Hidden acceptance tests per ticket turn "it says it is done" into a measured result.
 - **A hand-off can be the right answer.** The scorecard counts a correct hand-off as a right
   call, so the agent is not pushed to force a PR on work it should not do.
+- **Triage is code, not a model call.** Deciding that a CI ticket goes to a person needs the policy, not a
+  model, so it costs nothing and is the same every time. Because it asks the live policy, a policy
+  change moves triage with it.
+- **Guardrail changes are tested like code.** The lab replays real sessions with real tests before a change
+  goes live, and a floor keeps the parts that must never loosen out of reach of any version.
+- **The live demo runs the real rules.** The gate, the floor and triage in the page are a port of the
+  Python, checked against it on every case in CI (`tests/test_parity.py`).
 - **Replay first.** Recorded sessions make the demo and CI free and deterministic; live mode
   uses the same format, so a real session can be added to the eval set as it is.
 - **Costs are configurable.** Token prices in `policy.json` are example rates; set your own.
@@ -147,12 +212,14 @@ curl -H "X-User: dana" localhost:8012/api/board
 ## Layout
 
 ```
-ticketpilot/      agent loop, policy, workspace, PR text, scorecard, live mode, service and API, site builder, CLI
+ticketpilot/      agent loop, policy, workspace, PR text, scorecard, triage, policy lab, live mode, service and API, site builder, CLI
+ticketpilot/web/  the live demo's CSS and JS, and gate.js (the browser port of the gate, floor and triage)
 policy.json       the guardrails
 sample_repo/      synthetic shipcalc library with its own tests
 issues/           seven seeded issues with the expected outcome
 recordings/       replayed sessions, one per issue
 evals/acceptance/ hidden acceptance tests
+evals/triage.json held-back issues for the triage eval
 team-setup/       Claude Code setup for the team
 site/             the static live demo
 tests/            tests for all of the above

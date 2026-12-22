@@ -186,8 +186,17 @@ class Service:
         for m in self.merges:
             if self.main_sha() != m["from"] or not _patch(self.main, m["diff"]) or self.main_sha() != m["to"]:
                 raise RuntimeError(f"main can't be rebuilt: merge {m['seq']} ({m['issue']}) does not replay to {m['to']}")
+        self._applied = len(self.merges)
         if self.merges:
             log.info("main rebuilt", extra={"ctx": {"merges": len(self.merges), "main": self.main_sha()}})
+
+    def sync_main(self):
+        """The API and the worker are separate processes sharing one database. Before main is used,
+        catch up with merges another process recorded."""
+        n = self.s.x("SELECT COUNT(*) FROM records WHERE collection='merges'").fetchone()[0]
+        if n != self._applied:
+            self._rebuild_main()
+        return self.main_sha()
 
     def close(self):
         shutil.rmtree(self.main, ignore_errors=True)
@@ -314,7 +323,7 @@ class Service:
             self.audit.record("budget", "run.deferred", issue, {"spent": today, "budget": budget, "until": fmt(nxt)})
             log.info("run deferred", extra={"ctx": {"issue": issue, "spent": today, "budget": budget}})
             return {"deferred": fmt(nxt)}
-        sha = self.main_sha()
+        sha = self.sync_main()
         rec = self.root / "recordings" / f"{issue}.json"
         if not rec.exists():
             raise Permanent(f"no recorded session for {issue}: the offline demo replays recordings; live mode needs ANTHROPIC_API_KEY")
@@ -366,6 +375,7 @@ class Service:
 
     def _apply(self, diff, extra_tests=None):
         """A fresh copy of main with the diff applied (strict, like git apply). None if it does not apply."""
+        self.sync_main()
         tmp = Path(tempfile.mkdtemp(prefix="ticketpilot-check-"))
         shutil.copytree(self.main, tmp, dirs_exist_ok=True, ignore=IGNORE)
         if not _patch(tmp, diff):
@@ -443,7 +453,7 @@ class Service:
         busy = [j["payload"]["issue"] for j in self.jobs.list("queued") + self.jobs.list("running") if j["kind"] in ("pr.merge", "pr.recheck")]
         if busy:
             self._refuse(user, "pr.merge", f"{', '.join(sorted(set(busy)))} is merging or being re-checked; {issue} waits for the new main")
-        if (pr.get("acceptance") or {}).get("base") != self.main_sha():
+        if (pr.get("acceptance") or {}).get("base") != self.sync_main():
             self._refuse(user, "pr.merge", f"main has moved since {issue} was checked; wait for the re-check on the new main")
         r = self.jobs.enqueue("pr.merge", {"issue": issue, "by": user}, key=f"merge:{issue}")
         self.audit.record(user, "pr.merge.queued", issue, {}, USERS[user]["role"])
@@ -453,11 +463,12 @@ class Service:
         issue = p["issue"]
         pr = self.pr(issue)
         self.adapters["GitHub"].call("merge", branch=pr["branch"], method="squash", by=p["by"])
-        before = self.main_sha()
+        before = self.sync_main()
         if not _patch(self.main, pr["diff"]):
             raise Permanent("merge conflict on main")
         after = self.main_sha()
         seq = len(self.merges) + 1
+        self._applied = seq
         self.s.put("merges", f"{seq:04d}", {"seq": seq, "issue": issue, "at": fmt(self.s.clock()), "from": before, "to": after,
                                             "files": pr["files"], "diff": pr["diff"], "by": p["by"]})
         pr["status"] = "merged"

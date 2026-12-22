@@ -150,7 +150,7 @@ def make_app(svc, secret=None, trust_x_user=False, demo=False):
     @app.get("/api/merges")
     def merges(authorization: str = A, x_user: str = X):
         user(authorization, x_user)
-        return [{k: v for k, v in m.items() if k != "diff"} for m in svc.merges] + [{"main": svc.main_sha()}]
+        return [{k: v for k, v in m.items() if k != "diff"} for m in svc.merges] + [{"main": svc.sync_main()}]
 
     @app.get("/api/budget")
     def budget(authorization: str = A, x_user: str = X):
@@ -261,7 +261,7 @@ def make_app(svc, secret=None, trust_x_user=False, demo=False):
 
     @app.get("/api/health")
     def health():
-        return {"ok": True, "schema": svc.s.schema_version(), "main": svc.main_sha(), "policy": svc.active_policy()["version"],
+        return {"ok": True, "schema": svc.s.schema_version(), "main": svc.sync_main(), "policy": svc.active_policy()["version"],
                 "jobs": svc.jobs.counts(), "audit": svc.audit.verify(), "integrations": svc.integrations()}
 
     return app
