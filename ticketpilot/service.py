@@ -754,6 +754,8 @@ def demo_run():
         svc.jobs.run_due()
 
     svc.update_setting("ari", "webhook_url", "https://hooks.example.test/patchbay")
+    for who_, label in (("ari", "github-app"), ("dana", "dana-laptop"), ("kofi", "kofi-cli")):  # fixed demo tokens, never real ones
+        svc.keys.issue(who_, label, actor="ari", token=f"pb_demo_{label.replace('-', '_')}_000000")
     until(at(7, 9))
     for n, iid in enumerate(["SC-101", "SC-102", "SC-103", "SC-104", "SC-105", "SC-106"]):
         svc.issue_labelled(iid, "agent-ok", f"d-7a{n + 1}")
