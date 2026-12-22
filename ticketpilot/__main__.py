@@ -4,6 +4,8 @@
                                              write out/scorecard.json and site/index.html
   python -m ticketpilot run SC-102           offline: show one run step by step
   python -m ticketpilot live SC-101          live: Claude Agent SDK (needs ANTHROPIC_API_KEY)
+  python -m ticketpilot eval                 triage eval on held-back issues with planted traps
+  python -m ticketpilot worker               run due jobs and the weekly digest against PATCHBAY_DB, every few seconds
 """
 from __future__ import annotations
 
@@ -31,7 +33,12 @@ def print_run(row: dict) -> None:
 
 
 def cmd_demo(args) -> int:
-    card = run_all(ROOT)
+    from .workspace import RunnerUnavailable
+    try:
+        card = run_all(ROOT)
+    except RunnerUnavailable as e:
+        print(f"The test runner can't run, so no result would mean anything: {e}.\nInstall the test dependencies: pip install -r requirements.txt", file=sys.stderr)
+        return 3
     s = card["summary"]
     print("ticketpilot offline demo: replayed sessions, real test runs, synthetic repo\n")
     print(f"{'issue':<8}{'verdict':<17}{'tests':>6}{'blocked':>9}{'cost $':>9}  reason")
@@ -75,6 +82,37 @@ def cmd_live(args) -> int:
     return 0
 
 
+def cmd_eval(args) -> int:
+    from .evals import triage_eval
+    r = triage_eval(ROOT)
+    for c in r["cases"]:
+        print(f"{'ok ' if c['ok'] else 'BAD'} {c['id']:<7} expect {c['expect']:<8} got {c['got']:<8} {c['rule']:<18} {c['reason'][:70]}")
+    print(f"\nTriage: {r['passed']} of {r['total']} cases decided as expected.")
+    return 0 if r["passed"] == r["total"] else 1
+
+
+def cmd_worker(args) -> int:
+    import os
+    import time as _t
+    from .platform.logs import setup
+    from .platform.store import Store
+    from .service import Service
+    import sys as _s
+    setup(stream=_s.stdout)
+    svc = Service(Store(os.environ.get("PATCHBAY_DB", "var/service.db")), webhook_secret=os.environ.get("PATCHBAY_WEBHOOK_SECRET"))
+    try:
+        while True:
+            svc.tick()
+            svc.jobs.run_due()
+            if args.once:
+                return 0
+            _t.sleep(args.interval)
+    except KeyboardInterrupt:
+        return 0
+    finally:
+        svc.close()
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog="ticketpilot")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -87,8 +125,12 @@ def main(argv=None) -> int:
     lv.add_argument("issue")
     lv.add_argument("--out", default="out")
     lv.add_argument("--model", default=None)
+    sub.add_parser("eval")
+    w = sub.add_parser("worker")
+    w.add_argument("--interval", type=float, default=5.0)
+    w.add_argument("--once", action="store_true")
     args = p.parse_args(argv)
-    return {"demo": cmd_demo, "run": cmd_run, "live": cmd_live}[args.cmd](args)
+    return {"demo": cmd_demo, "run": cmd_run, "live": cmd_live, "eval": cmd_eval, "worker": cmd_worker}[args.cmd](args)
 
 
 if __name__ == "__main__":

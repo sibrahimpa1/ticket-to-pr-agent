@@ -10,7 +10,7 @@ import pytest
 from ticketpilot.platform.adapters import Mock
 from ticketpilot.platform.auth import Forbidden
 from ticketpilot.platform.store import Store
-from ticketpilot.service import ENV, Service, T0, at, demo_run
+from ticketpilot.service import ENV, Service, T0, at, demo_run, gh_payload
 
 
 @pytest.fixture(scope="module")
@@ -43,14 +43,14 @@ def test_redelivered_webhook_starts_nothing(demo):
 
 def test_runs_over_the_daily_budget_wait_for_the_morning(demo):
     deferred = [e for e in demo.audit.entries() if e["action"] == "run.deferred"]
-    assert {e["target"] for e in deferred} == {"SC-106", "SC-107", "SC-102", "SC-103"}
+    assert {e["target"] for e in deferred} == {"SC-107", "SC-102", "SC-103"}
     assert all(e["detail"]["until"] == "Tue 8 Dec 07:00" for e in deferred)
     by_day = {}
     for r in demo.s.list("runs"):
         by_day[r["day"]] = by_day.get(r["day"], 0) + r["cost"]
     # a run starts only if the day's spend plus its estimate fits; the actual cost can differ slightly
     assert all(v <= 0.40 + 0.01 for v in by_day.values())
-    assert {r["issue"] for r in demo.s.list("runs") if r["day"] == "2026-12-08" and r["mode"] == "new"} == {"SC-106", "SC-107"}
+    assert {r["issue"] for r in demo.s.list("runs") if r["day"] == "2026-12-08" and r["mode"] == "new"} == {"SC-107"}
 
 
 def test_github_timeout_retries_on_the_same_branch(demo):
@@ -95,7 +95,7 @@ def test_main_after_the_merges_has_every_change_and_its_tests_pass(demo):
 
 def test_handoffs_go_to_the_tech_lead_and_are_taken(demo):
     hs = {h["issue"]: h for h in demo.s.list("handoffs")}
-    assert set(hs) == {"SC-104", "SC-105", "SC-106", "SC-107"}
+    assert set(hs) == {"SC-104", "SC-105", "SC-106", "SC-107", "SC-109"}
     assert all(h["assignee"] == "dana" and h["_status"] == "taken" for h in hs.values())
     assert hs["SC-105"]["taken_by"] == "kofi"
     texts = [c["text"] for c in demo.adapters["Slack"].calls]
@@ -147,15 +147,21 @@ def test_api(demo):
     svc, _, until = fresh()
     c = TestClient(make_app(svc, secret="s3"))
     body = json.dumps({"issue": "SC-101", "label": "agent-ok", "delivery": "d9"}).encode()
-    assert c.post("/api/webhooks/github", content=body, headers={"X-Hub-Signature-256": "sha256=bad"}).status_code == 401
+    body = json.dumps(gh_payload(101, svc.issues["SC-101"]["title"], svc.issues["SC-101"]["body"], ["bug", "agent-ok"])).encode()
+    hdr = {"X-GitHub-Event": "issues", "X-GitHub-Delivery": "d9"}
+    assert c.post("/api/webhooks/github", content=body, headers=dict(hdr, **{"X-Hub-Signature-256": "sha256=bad"})).status_code == 401
     sig = "sha256=" + hmac.new(b"s3", body, hashlib.sha256).hexdigest()
-    assert c.post("/api/webhooks/github", content=body, headers={"X-Hub-Signature-256": sig}).status_code == 202
+    assert c.post("/api/webhooks/github", content=body, headers=dict(hdr, **{"X-Hub-Signature-256": sig})).status_code == 202
+    assert c.post("/api/webhooks/github", content=body, headers=dict(hdr, **{"X-Hub-Signature-256": sig})).json() == {"duplicate": True}
     until(at(7, 9))
-    assert c.get("/api/prs", headers={"X-User": "kofi"}).json()[0]["status"] == "ready"
-    assert c.post("/api/prs/SC-101/merge", headers={"X-User": "kofi"}).status_code == 403
-    assert c.post("/api/prs/SC-101/approve", headers={"X-User": "kofi"}).status_code == 200
-    assert c.post("/api/prs/SC-101/merge", headers={"X-User": "dana"}).status_code == 202
-    assert c.get("/api/board", headers={"X-User": "nobody"}).status_code == 403
-    assert c.get("/api/budget", headers={"X-User": "lena"}).json()["daily_budget"] == 0.40
+    keys = {u: svc.keys.issue(u)["token"] for u in ("kofi", "dana", "lena")}
+    h = lambda u: {"Authorization": f"Bearer {keys[u]}"}  # noqa: E731
+    assert c.get("/api/prs", headers={"X-User": "kofi"}).status_code == 401  # X-User is not trusted by default
+    assert c.get("/api/prs", headers=h("kofi")).json()[0]["status"] == "ready"
+    assert c.post("/api/prs/SC-101/merge", headers=h("kofi")).status_code == 403
+    assert c.post("/api/prs/SC-101/approve", headers=h("kofi")).status_code == 200
+    assert c.post("/api/prs/SC-101/merge", headers=h("dana")).status_code == 202
+    assert c.get("/api/board", headers={"Authorization": "Bearer pb_nope_nope_nope_nope"}).status_code == 401
+    assert c.get("/api/budget", headers=h("lena")).json()["daily_budget"] == 0.40
     assert c.get("/api/health").json()["audit"]["ok"]
     svc.close()

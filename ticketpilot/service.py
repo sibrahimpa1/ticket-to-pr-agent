@@ -15,10 +15,21 @@ with roles, a daily model budget and a hash-chained audit log.
   diff must apply cleanly, the tests and the acceptance test must still pass. A PR that no longer
   applies is re-run by the agent on the new main.
 - Runs that end without a PR are handed to the tech lead with the reason, and a person takes them.
+
+Round 2 adds:
+- Pre-flight triage before any spend: an issue that can only be done on a protected or denied path,
+  or that is too large, goes to a person at once; one with no expected result gets a question on the
+  issue and waits for the reporter's edit. Runs are budgeted on a per-issue estimate from past runs.
+- Main is a journal of merges in the database, replayed on start, so a restart keeps main, PR bases and
+  re-checks. A test runner that can't run is retried as a job and never counted against the agent.
+- The policy is versioned. A change is previewed in the policy lab (every recorded session replayed
+  under it) and applied with the preview's token by the tech lead; rollback makes a new version.
+- Signed outgoing webhooks, a weekly digest, settings with ranges, If-Match on review actions.
 """
 from __future__ import annotations
 
 import calendar
+import sys
 import hashlib
 import json
 import logging
@@ -28,14 +39,18 @@ import tempfile
 import time
 from pathlib import Path
 
+from . import lab
 from .agent import ReplayModel, run_ticket
+from .platform import webhooks
 from .platform.adapters import Mock
 from .platform.audit import Audit
 from .platform.auth import Forbidden, Roles
 from .platform.jobs import Jobs, Permanent
-from .platform.store import Store
+from .platform.keys import ApiKeys
+from .platform.store import Conflict, Store
 from .policy import Policy
 from .scorecard import ROOT, verdict
+from .triage import triage
 from .workspace import IGNORE, Workspace
 
 log = logging.getLogger("ticketpilot")
@@ -45,13 +60,21 @@ USERS = {"dana": {"name": "Dana Whitfield", "role": "Tech lead"}, "kofi": {"name
 PERMISSIONS = {
     "issue.queue": ["Tech lead", "Developer"], "pr.approve": ["Tech lead", "Developer"], "pr.merge": ["Tech lead"],
     "handoff.take": ["Tech lead", "Developer"], "budget.set": ["Engineering manager", "Admin"],
-    "errors.manage": ["Admin"], "settings.edit": ["Admin"],
+    "errors.manage": ["Admin"], "settings.edit": ["Admin"], "worker.run": ["Admin"], "keys.manage": ["Admin"],
+    "policy.preview": ["Tech lead", "Admin"], "policy.apply": ["Tech lead"],
     "read": ["Tech lead", "Developer", "Engineering manager", "Admin"],
 }
 DEFAULT_SETTINGS = {"daily_budget": 0.40, "run_estimate": 0.10, "run_hour": 7, "alert_channel": "#eng-agent",
-                    "label": "agent-ok"}
+                    "label": "agent-ok", "issue_prefix": "SC", "webhook_url": "", "rate_per_minute": 120,
+                    "digest_weekday": 0, "digest_hour": 8}
+# type, lowest, highest (None for text)
+SETTING_RANGES = {"daily_budget": (float, 0.0, 50.0), "run_estimate": (float, 0.01, 5.0), "run_hour": (int, 0, 23),
+                  "alert_channel": (str, None, None), "label": (str, None, None), "issue_prefix": (str, None, None),
+                  "webhook_url": (str, None, None), "rate_per_minute": (int, 10, 6000), "digest_weekday": (int, 0, 6),
+                  "digest_hour": (int, 0, 23)}
 ENV = {"GitHub": ["GITHUB_TOKEN", "GITHUB_WEBHOOK_SECRET", "TARGET_REPO"], "Claude": ["ANTHROPIC_API_KEY"],
-       "Slack": ["SLACK_WEBHOOK_URL"]}
+       "Slack": ["SLACK_WEBHOOK_URL"], "Webhook": ["PATCHBAY_WEBHOOK_SECRET"]}
+WEEKDAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
 T0 = calendar.timegm((2026, 12, 7, 8, 0, 0))  # Mon 7 Dec 2026, 08:00 UTC
 
 
@@ -69,8 +92,41 @@ def day(ts):
     return f"{t.tm_year}-{t.tm_mon:02d}-{t.tm_mday:02d}"
 
 
+def week(ts):
+    t = time.gmtime(ts)
+    y, w, _ = __import__("datetime").date(t.tm_year, t.tm_mon, t.tm_mday).isocalendar()
+    return f"{y}-W{w:02d}"
+
+
+def check_setting(key, value):
+    """The value, converted to its type, or ValueError naming the allowed range."""
+    if key not in SETTING_RANGES:
+        raise KeyError(key)
+    kind, lo, hi = SETTING_RANGES[key]
+    if kind is str:
+        if not isinstance(value, str):
+            raise ValueError(f"{key} must be text")
+        if key == "webhook_url" and value and not value.startswith("https://"):
+            raise ValueError("webhook_url must start with https://")
+        if key in ("label", "issue_prefix", "alert_channel") and not value.strip():
+            raise ValueError(f"{key} can't be empty")
+        return value.strip()
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or (kind is int and value != int(value)):
+        raise ValueError(f"{key} must be a {'whole number' if kind is int else 'number'} between {lo} and {hi}")
+    value = kind(value)
+    if not lo <= value <= hi:
+        raise ValueError(f"{key} must be between {lo} and {hi}")
+    return value
+
+
 def branch(issue):
     return "agent/" + issue.lower()
+
+
+def _patch(cwd, diff):
+    proc = subprocess.run(["patch", "-p1", "-s", "--fuzz=0", "--no-backup-if-mismatch", "-f"], input=diff, cwd=cwd,
+                          capture_output=True, text=True)
+    return proc.returncode == 0
 
 
 def files_of(diff):
@@ -78,28 +134,60 @@ def files_of(diff):
 
 
 class Service:
-    def __init__(self, store=None, adapters=None, root: Path = ROOT):
+    def __init__(self, store=None, adapters=None, root: Path = ROOT, webhook_secret=None):
         self.s = store or Store()
         self.audit = Audit(self.s)
         self.jobs = Jobs(self.s, self.audit, base_delay=300)
         self.roles = Roles(USERS, PERMISSIONS)
+        self.keys = ApiKeys(self.s, self.audit)
         self.root = Path(root)
-        self.policy = Policy.load(self.root / "policy.json")
-        self.issues = {i["id"]: i for i in json.loads((self.root / "issues" / "issues.json").read_text())}
         self.adapters = adapters or {k: Mock(k) for k in ENV}
-        self.main = Path(tempfile.mkdtemp(prefix="ticketpilot-main-"))
-        shutil.copytree(self.root / "sample_repo", self.main, dirs_exist_ok=True, ignore=IGNORE)
-        self.merges = []
+        self.adapters.setdefault("Webhook", Mock("Webhook"))
+        self.webhook_secret = webhook_secret or "demo-webhook-secret"
         for k, v in DEFAULT_SETTINGS.items():
             if self.s.setting(k) is None:
                 self.s.set_setting(k, v)
-        self.jobs.handler("agent.run")(lambda p, j: self._run(p))
-        self.jobs.handler("pr.open")(lambda p, j: self._open(p))
-        self.jobs.handler("acceptance.run")(lambda p, j: self._acceptance(p))
-        self.jobs.handler("pr.merge")(lambda p, j: self._merge(p))
-        self.jobs.handler("pr.recheck")(lambda p, j: self._recheck(p))
+        self.seeded = json.loads((self.root / "issues" / "issues.json").read_text())
+        for i in self.seeded:  # the seeded issues exist in the tracker; labelling them starts the work
+            if self.s.get("issues", i["id"]) is None:
+                self.s.put("issues", i["id"], dict(i, source="seed"), status="open")
+        if not self.s.list("policies"):
+            self.s.put("policies", "v1", {"version": 1, "policy": json.loads((self.root / "policy.json").read_text()),
+                                          "by": "repo", "note": "policy.json", "at": fmt(self.s.clock())}, status="active")
+        self._baseline = {}
+        self.main = Path(tempfile.mkdtemp(prefix="ticketpilot-main-"))
+        self._rebuild_main()
+        for kind, fn in {"agent.run": self._run, "pr.open": self._open, "acceptance.run": self._acceptance, "pr.merge": self._merge,
+                         "pr.recheck": self._recheck, "digest.weekly": self._digest, "webhook.send": self._send_webhook}.items():
+            self.jobs.handler(kind)(lambda p, j, fn=fn: fn(p))
         self.jobs.handler("notify")(lambda p, j: self.adapters["Slack"].call(
             "send", channel=self.s.setting("alert_channel"), text=p["text"]))
+
+    @property
+    def issues(self):
+        return {i["id"]: i for i in self.s.list("issues")}
+
+    @property
+    def policy(self):
+        return lab._policy(self.active_policy()["policy"])
+
+    def active_policy(self):
+        return self.s.list("policies", "active")[-1]
+
+    @property
+    def merges(self):
+        return [m for m in sorted(self.s.list("merges"), key=lambda m: m["seq"])]
+
+    def _rebuild_main(self):
+        """Main = the sample repo plus every merged diff, in order. Each step is checked against the
+        main hash recorded when it merged, so a journal that no longer replays cleanly is refused."""
+        shutil.rmtree(self.main, ignore_errors=True)
+        shutil.copytree(self.root / "sample_repo", self.main, dirs_exist_ok=True, ignore=IGNORE)
+        for m in self.merges:
+            if self.main_sha() != m["from"] or not _patch(self.main, m["diff"]) or self.main_sha() != m["to"]:
+                raise RuntimeError(f"main can't be rebuilt: merge {m['seq']} ({m['issue']}) does not replay to {m['to']}")
+        if self.merges:
+            log.info("main rebuilt", extra={"ctx": {"merges": len(self.merges), "main": self.main_sha()}})
 
     def close(self):
         shutil.rmtree(self.main, ignore_errors=True)
@@ -137,29 +225,87 @@ class Service:
         self.s.put("prs", pr["issue"], pr, status=status or pr["status"])
 
     # ---------------------------------------------------------------- intake
+    def github_event(self, event, payload, delivery):
+        """A GitHub `issues` delivery: labeled starts intake, edited re-triages an issue that waits for
+        information. The delivery id is recorded, so a redelivery is a no-op."""
+        if event != "issues" or not isinstance(payload, dict) or "issue" not in payload:
+            return {"ignored": True, "why": "only issues events are handled"}
+        if not delivery:
+            raise ValueError("X-GitHub-Delivery is missing")
+        if self.s.get("deliveries", delivery):
+            log.info("webhook redelivered", extra={"ctx": {"delivery": delivery}})
+            return {"duplicate": True}
+        gi = payload["issue"]
+        iid = f"{self.s.setting('issue_prefix')}-{int(gi['number'])}"
+        labels = sorted({(lb.get("name") if isinstance(lb, dict) else lb) for lb in gi.get("labels", [])} - {None})
+        who = (payload.get("sender") or {}).get("login", "github")
+        old = self.s.get("issues", iid)
+        rec = dict({k: v for k, v in (old or {}).items() if not k.startswith("_")}, id=iid, title=gi.get("title", ""),
+                   body=gi.get("body") or "", labels=labels, number=int(gi["number"]))
+        rec.setdefault("source", "github")
+        self.s.put("issues", iid, rec, status=(old or {}).get("_status", "open"))
+        self.s.put("deliveries", delivery, {"event": event, "action": payload.get("action"), "issue": iid, "at": fmt(self.s.clock())})
+        action = payload.get("action")
+        if action == "labeled":
+            return self.issue_labelled(iid, (payload.get("label") or {}).get("name"), delivery, by=who)
+        if action == "edited" and (old or {}).get("_status") == "needs_info":
+            self.audit.record(who, "issue.edited", iid, {"delivery": delivery})
+            return self._intake(iid, delivery, who)
+        return {"ignored": True, "why": f"issues.{action} needs no action"}
+
     def issue_labelled(self, issue, label, delivery, by="dana"):
-        """The GitHub webhook. Only the agent label starts a run; the delivery id makes a redelivery a no-op."""
+        """An issue got a label. Only the agent label starts intake; the delivery id makes a redelivery a no-op."""
         if label != self.s.setting("label"):
             return {"ignored": True}
         if issue not in self.issues:
             raise KeyError(issue)
-        r = self.jobs.enqueue("agent.run", {"issue": issue, "mode": "new", "by": by}, key=f"run:{issue}:{delivery}")
-        if not r["duplicate"]:
-            self.audit.record(by, "issue.labelled", issue, {"label": label, "delivery": delivery}, USERS.get(by, {}).get("role"))
-        else:
+        if self.s.get("intake", delivery):
             log.info("webhook redelivered", extra={"ctx": {"issue": issue, "delivery": delivery}})
-        return r
+            return {"duplicate": True}
+        self.audit.record(by, "issue.labelled", issue, {"label": label, "delivery": delivery}, USERS.get(by, {}).get("role"))
+        return self._intake(issue, delivery, by)
+
+    def history(self):
+        """Past runs with their issue's labels, for cost estimates."""
+        iss = self.issues
+        return [dict(cost=r["cost"], labels=iss.get(r["issue"], {}).get("labels", [])) for r in self.s.list("runs") if r["mode"] == "new"]
+
+    def _intake(self, issue, delivery, by):
+        i = self.issues[issue]
+        t = triage(i, self.policy, self.history(), float(self.s.setting("run_estimate")))
+        t["at"], t["policy"] = fmt(self.s.clock()), self.active_policy()["version"]
+        self.s.put("intake", delivery, {"issue": issue, "decision": t["decision"]})
+        self.s.put("triage", issue, t, status=t["decision"])
+        self.audit.record("triage", "issue.triaged", issue, {"decision": t["decision"], "rule": t["rule"], "estimate": t["estimate"]})
+        gh = self.adapters["GitHub"]
+        rec = {k: v for k, v in i.items() if not k.startswith("_")}
+        if t["decision"] == "run":
+            self.s.put("issues", issue, rec, status="queued")
+            return self.jobs.enqueue("agent.run", {"issue": issue, "mode": "new", "by": by, "estimate": t["estimate"]},
+                                     key=f"run:{issue}:{delivery}")
+        if t["decision"] == "clarify":
+            self.s.put("issues", issue, rec, status="needs_info")
+            gh.call("comment", issue=issue, body=f"Before the agent picks this up: {t['needs']}")
+            gh.call("label", issue=issue, add="needs-info")
+            self.emit("issue.needs_info", {"issue": issue, "question": t["needs"]}, ref=f"{issue}:{delivery}")
+            return {"needs_info": True, "question": t["needs"]}
+        self.s.put("issues", issue, rec, status="handed_off")
+        gh.call("comment", issue=issue, body=f"Not for the agent: {t['reason']}. Assigned to {USERS['dana']['name']}.")
+        self._handoff(issue, "triage", f"before any run: {t['reason']}", f"triage:{delivery}", rule=t["rule"], saved=t["estimate"])
+        return {"handed_off": True, "rule": t["rule"], "saved": t["estimate"]}
 
     def requeue(self, user, issue):
         """Run the agent again on an issue by hand (for example after a hand-off was fixed)."""
         self._require(user, "issue.queue")
+        if issue not in self.issues:
+            raise KeyError(issue)
         return self.jobs.enqueue("agent.run", {"issue": issue, "mode": "new", "by": user},
                                  key=f"run:{issue}:manual:{int(self.s.clock())}")
 
     # ---------------------------------------------------------------- jobs
     def _run(self, p):
         issue, now = p["issue"], self.s.clock()
-        budget, est = float(self.s.setting("daily_budget")), float(self.s.setting("run_estimate"))
+        budget, est = float(self.s.setting("daily_budget")), float(p.get("estimate") or self.s.setting("run_estimate"))
         today = self.spent(day(now))
         if today + est > budget + 1e-9:
             t = time.gmtime(now)
@@ -169,15 +315,19 @@ class Service:
             log.info("run deferred", extra={"ctx": {"issue": issue, "spent": today, "budget": budget}})
             return {"deferred": fmt(nxt)}
         sha = self.main_sha()
+        rec = self.root / "recordings" / f"{issue}.json"
+        if not rec.exists():
+            raise Permanent(f"no recorded session for {issue}: the offline demo replays recordings; live mode needs ANTHROPIC_API_KEY")
         self.adapters["Claude"].call("session", issue=issue, model="replay")
-        with Workspace(self.main) as ws:
-            res = run_ticket(self.issues[issue], ReplayModel.from_file(self.root / "recordings" / f"{issue}.json"), self.policy, ws)
+        with Workspace(self.main) as ws:  # a runner that can't run raises RunnerUnavailable: the job retries
+            res = run_ticket(self.issues[issue], ReplayModel.from_file(rec), self.policy, ws)
         row = res.to_dict(self.policy)
         n = len([r for r in self.s.list("runs") if r["issue"] == issue]) + 1
-        run = {"id": f"{issue}#{n}", "issue": issue, "n": n, "mode": p["mode"], "at": fmt(now), "day": day(now), "base": sha,
+        run = {"id": f"{issue}#{n}", "issue": issue, "n": n, "mode": p["mode"], "at": fmt(now), "ts": now, "day": day(now), "base": sha,
                "outcome": row["outcome"], "reason": row["reason"], "reason_kind": row["reason_kind"], "cost": row["cost"],
                "test_runs": row["test_runs"], "failed_test_runs": row["failed_test_runs"], "denials": row["denials"],
-               "files": files_of(row["diff"]), "diff": row["diff"], "pr_text": row["pr"]}
+               "files": files_of(row["diff"]), "diff": row["diff"], "pr_text": row["pr"], "policy": self.active_policy()["version"],
+               "estimate": p.get("estimate"), "labels": self.issues[issue].get("labels", [])}
         self.s.put("runs", run["id"], run, status=row["outcome"])
         self.audit.record("agent", "run.finished", issue, {"outcome": row["outcome"], "cost": row["cost"], "base": sha})
         if row["outcome"] == "draft_pr":
@@ -186,13 +336,14 @@ class Service:
             self._handoff(issue, row["reason_kind"], row["reason"], run["id"])
         return {"outcome": row["outcome"], "cost": row["cost"]}
 
-    def _handoff(self, issue, kind, reason, ref):
+    def _handoff(self, issue, kind, reason, ref, rule="", saved=0.0):
         h = self.s.get("handoffs", issue)
         if h and h["_status"] == "open" and h["ref"] == ref:
             return
-        self.s.put("handoffs", issue, {"issue": issue, "kind": kind, "reason": reason, "ref": ref, "assignee": "dana",
-                                       "at": fmt(self.s.clock()), "taken_by": None, "note": ""}, status="open")
-        self.audit.record("agent", "handoff", issue, {"kind": kind, "why": reason})
+        self.s.put("handoffs", issue, {"issue": issue, "kind": kind, "reason": reason, "ref": ref, "assignee": "dana", "rule": rule,
+                                       "saved": saved, "at": fmt(self.s.clock()), "taken_by": None, "note": ""}, status="open")
+        self.audit.record("triage" if kind == "triage" else "agent", "handoff", issue, {"kind": kind, "why": reason})
+        self.emit("handoff.opened", {"issue": issue, "kind": kind, "reason": reason, "assignee": "dana"}, ref=f"{issue}:{ref}")
         self.notify(f"{issue} needs a person ({kind}): {reason.rstrip('.')}. Assigned to {USERS['dana']['name']}.", key=f"notify:handoff:{issue}:{ref}")
 
     def _open(self, p):
@@ -217,9 +368,7 @@ class Service:
         """A fresh copy of main with the diff applied (strict, like git apply). None if it does not apply."""
         tmp = Path(tempfile.mkdtemp(prefix="ticketpilot-check-"))
         shutil.copytree(self.main, tmp, dirs_exist_ok=True, ignore=IGNORE)
-        proc = subprocess.run(["patch", "-p1", "-s", "--fuzz=0", "--no-backup-if-mismatch", "-f"], input=diff, cwd=tmp,
-                              capture_output=True, text=True)
-        if proc.returncode != 0:
+        if not _patch(tmp, diff):
             shutil.rmtree(tmp, ignore_errors=True)
             return None
         return tmp
@@ -251,6 +400,7 @@ class Service:
             pr["status"] = "ready"
             gh.call("label", branch=pr["branch"], add="ready-for-review")
             self.audit.record("eval", "acceptance.passed", issue, {"summary": acc["summary"]})
+            self.emit("pr.ready", {"issue": issue, "pr": pr["number"], "branch": pr["branch"], "base": pr["acceptance"]["base"]}, ref=f"{issue}:{pr['run']}")
         else:
             pr["status"] = "needs_changes"
             gh.call("label", branch=pr["branch"], add="acceptance-failed")
@@ -262,11 +412,16 @@ class Service:
         return {"passed": acc["passed"]}
 
     # ---------------------------------------------------------------- review and merge
-    def approve(self, user, issue):
+    def _fresh(self, pr, expect):
+        if expect is not None and pr["_version"] != int(expect):
+            raise Conflict(f"{pr['issue']} changed since you loaded it (version {pr['_version']}, you had {expect}); reload and try again")
+
+    def approve(self, user, issue, expect=None):
         self._require(user, "pr.approve")
         pr = self.pr(issue)
         if pr is None:
             raise KeyError(issue)
+        self._fresh(pr, expect)
         if pr["status"] != "ready":
             self._refuse(user, "pr.approve", f"{issue} is {pr['status'].replace('_', ' ')}: only a PR that passed the hidden acceptance test on the current main can be approved")
         pr["approved_by"] = user
@@ -277,11 +432,12 @@ class Service:
         self.audit.record(user, "pr.approved", issue, {}, USERS[user]["role"])
         return pr
 
-    def merge(self, user, issue):
+    def merge(self, user, issue, expect=None):
         self._require(user, "pr.merge")
         pr = self.pr(issue)
         if pr is None:
             raise KeyError(issue)
+        self._fresh(pr, expect)
         if pr["status"] != "approved":
             self._refuse(user, "pr.merge", f"{issue} is {pr['status'].replace('_', ' ')}: it needs an approval first")
         busy = [j["payload"]["issue"] for j in self.jobs.list("queued") + self.jobs.list("running") if j["kind"] in ("pr.merge", "pr.recheck")]
@@ -298,17 +454,18 @@ class Service:
         pr = self.pr(issue)
         self.adapters["GitHub"].call("merge", branch=pr["branch"], method="squash", by=p["by"])
         before = self.main_sha()
-        proc = subprocess.run(["patch", "-p1", "-s", "--fuzz=0", "--no-backup-if-mismatch", "-f"], input=pr["diff"], cwd=self.main,
-                              capture_output=True, text=True)
-        if proc.returncode != 0:
+        if not _patch(self.main, pr["diff"]):
             raise Permanent("merge conflict on main")
         after = self.main_sha()
+        seq = len(self.merges) + 1
+        self.s.put("merges", f"{seq:04d}", {"seq": seq, "issue": issue, "at": fmt(self.s.clock()), "from": before, "to": after,
+                                            "files": pr["files"], "diff": pr["diff"], "by": p["by"]})
         pr["status"] = "merged"
         pr["merged_by"] = p["by"]
         pr["history"].append({"at": fmt(self.s.clock()), "what": f"merged by {USERS[p['by']]['name']}", "base": after})
         self._save_pr(pr)
-        self.merges.append({"issue": issue, "at": fmt(self.s.clock()), "from": before, "to": after, "files": pr["files"]})
         self.audit.record(p["by"], "pr.merged", issue, {"main": after}, USERS[p["by"]]["role"])
+        self.emit("pr.merged", {"issue": issue, "pr": pr["number"], "main": after, "by": p["by"]}, ref=issue)
         for other in self.s.list("prs"):
             if other["issue"] != issue and other["_status"] not in ("merged",) and set(other["files"]) & set(pr["files"]):
                 self.jobs.enqueue("pr.recheck", {"issue": other["issue"], "main": after, "after": issue}, key=f"recheck:{other['issue']}:{after}")
@@ -346,11 +503,13 @@ class Service:
         return entry
 
     # ---------------------------------------------------------------- hand-offs, settings, errors
-    def take(self, user, issue, note=""):
+    def take(self, user, issue, note="", expect=None):
         self._require(user, "handoff.take")
         h = self.s.get("handoffs", issue)
         if h is None or h["_status"] != "open":
             raise KeyError(issue)
+        if expect is not None and h["_version"] != int(expect):
+            raise Conflict(f"the hand-off for {issue} changed since you loaded it; reload and try again")
         h = {k: v for k, v in h.items() if not k.startswith("_")}
         h["taken_by"], h["note"], h["taken_at"] = user, note, fmt(self.s.clock())
         self.s.put("handoffs", issue, h, status="taken")
@@ -359,8 +518,7 @@ class Service:
 
     def update_setting(self, user, key, value):
         self._require(user, "budget.set" if key in ("daily_budget", "run_estimate") else "settings.edit")
-        if key not in DEFAULT_SETTINGS:
-            raise KeyError(key)
+        value = check_setting(key, value)
         old = self.s.setting(key)
         self.s.set_setting(key, value)
         self.audit.record(user, "setting.changed", key, {"from": old, "to": value}, USERS[user]["role"])
@@ -369,6 +527,160 @@ class Service:
     def error_action(self, user, job_id, action):
         self._require(user, "errors.manage")
         return (self.jobs.retry if action == "retry" else self.jobs.drop)(job_id, actor=user)
+
+    # ---------------------------------------------------------------- outgoing webhooks
+    def emit(self, event, data, ref):
+        """Queue a signed POST to the team's endpoint, once per (event, ref). No endpoint set: nothing."""
+        if not self.s.setting("webhook_url"):
+            return None
+        return self.jobs.enqueue("webhook.send", {"event": event, "data": data, "at": self.s.clock()}, key=f"wh:{event}:{ref}", max_attempts=6)
+
+    def _send_webhook(self, p):
+        body = webhooks.envelope(p["event"], p["data"], p["at"])
+        sig = webhooks.sign(self.webhook_secret, self.s.clock(), body)
+        self.adapters["Webhook"].call("post", url=self.s.setting("webhook_url"), body=body.decode(), signature=sig, event=p["event"])
+        return {"event": p["event"]}
+
+    # ---------------------------------------------------------------- policy lab
+    def _baseline_rows(self):
+        v = self.active_policy()
+        if v["version"] not in self._baseline:
+            from .scorecard import evaluate_issue
+            pol = lab._policy(v["policy"])
+            self._baseline[v["version"]] = [evaluate_issue(i, self.root / "recordings" / f"{i['id']}.json", pol, self.root / "sample_repo",
+                                                           self.root / "evals" / "acceptance") for i in self.seeded]
+        return self._baseline[v["version"]]
+
+    def preview_policy(self, user, changes, note=""):
+        """Replay every recorded session under the proposed policy. Returns the what-if and a token
+        that applies exactly this change to exactly this version."""
+        u = self._require(user, "policy.preview")
+        base = self.active_policy()
+        try:
+            proposed = lab.apply_changes(base["policy"], changes)
+        except lab.Refused as e:
+            self._refuse(user, "policy.preview", f"refused by the guardrail floor: {e}")
+        w = lab.whatif(self.root, base["policy"], proposed, self.seeded, list(self.issues.values()), self._baseline_rows())
+        token = lab.digest(base["version"], changes)
+        self.s.put("previews", token, {"token": token, "base": base["version"], "changes": changes, "note": note, "by": user,
+                                       "at": fmt(self.s.clock()), "whatif": w}, status="open")
+        self.audit.record(user, "policy.previewed", f"policy:v{base['version']}",
+                          {"changes": sorted(changes), "flips": w["flips"], "lost": w["lost"], "token": token}, u["role"])
+        return {"token": token, "base": base["version"], "whatif": w}
+
+    def apply_policy(self, user, token):
+        u = self._require(user, "policy.apply")
+        pv = self.s.get("previews", token)
+        if pv is None or pv["_status"] != "open":
+            raise KeyError(token)
+        base = self.active_policy()
+        if pv["base"] != base["version"]:
+            self._refuse(user, "policy.apply", f"the preview was made on v{pv['base']}, the policy is now v{base['version']}: preview again")
+        new = lab.apply_changes(base["policy"], pv["changes"])
+        n = base["version"] + 1
+        self.s.put("policies", f"v{base['version']}", {k: v for k, v in base.items() if not k.startswith("_")}, status="retired")
+        self.s.put("policies", f"v{n}", {"version": n, "policy": new, "by": user, "note": pv["note"], "changes": pv["changes"],
+                                         "token": token, "at": fmt(self.s.clock()), "whatif": {k: pv["whatif"][k] for k in ("flips", "lost", "gained", "right_calls", "cost")}},
+                   status="active")
+        self.s.put("previews", token, {k: v for k, v in pv.items() if not k.startswith("_")}, status="applied")
+        self.audit.record(user, "policy.applied", f"policy:v{n}", {"changes": pv["changes"], "token": token}, u["role"])
+        self.notify(f"Agent policy v{n} by {USERS[user]['name']}: {', '.join(sorted(pv['changes']))}. Replayed: "
+                    f"right calls {pv['whatif']['right_calls'][0]} -> {pv['whatif']['right_calls'][1]}.", key=f"notify:policy:v{n}")
+        self.emit("policy.applied", {"version": n, "changes": pv["changes"], "by": user}, ref=f"v{n}")
+        return {"version": n}
+
+    def rollback_policy(self, user, version):
+        """Make a new version with the content of an older one; history stays append-only."""
+        u = self._require(user, "policy.apply")
+        old = self.s.get("policies", f"v{int(version)}")
+        if old is None:
+            raise KeyError(version)
+        base = self.active_policy()
+        n = base["version"] + 1
+        self.s.put("policies", f"v{base['version']}", {k: v for k, v in base.items() if not k.startswith("_")}, status="retired")
+        self.s.put("policies", f"v{n}", {"version": n, "policy": old["policy"], "by": user, "note": f"rollback to v{old['version']}",
+                                         "changes": {}, "at": fmt(self.s.clock())}, status="active")
+        self.audit.record(user, "policy.rolled_back", f"policy:v{n}", {"to": old["version"]}, u["role"])
+        return {"version": n}
+
+    def policies(self):
+        return sorted(self.s.list("policies"), key=lambda v: v["version"])
+
+    # ---------------------------------------------------------------- schedule and digest
+    def tick(self):
+        """Called by the worker every few seconds: queue the weekly digest when it is due."""
+        now = self.s.clock()
+        t = time.gmtime(now)
+        if t.tm_wday == int(self.s.setting("digest_weekday")) and t.tm_hour >= int(self.s.setting("digest_hour")):
+            prev = now - 7 * 86400
+            return self.jobs.enqueue("digest.weekly", {"week": week(prev), "until": now}, key=f"digest:{week(prev)}")
+        return None
+
+    def digest(self, until, days=7):
+        """The week in numbers, from the database: what merged, what the eval caught, why tickets went to
+        people, what triage saved and what the model cost."""
+        since = until - days * 86400
+        audit = [e for e in self.audit.entries(limit=100000) if since <= e["at"] < until]
+        runs = [r for r in self.s.list("runs") if since <= r.get("ts", 0) < until]
+        merged = [e["target"] for e in reversed(audit) if e["action"] == "pr.merged"]
+        caught = sorted({e["target"] for e in audit if e["action"] == "acceptance.failed"})
+        hand = [h for h in self.s.list("handoffs")]
+        kinds = {}
+        for h in hand:
+            kinds[h["kind"]] = kinds.get(h["kind"], 0) + 1
+        saved = round(sum(h.get("saved") or 0 for h in hand if h["kind"] == "triage"), 4)
+        spend = round(sum(r["cost"] for r in runs), 4)
+        waits = sorted({e["target"] for e in audit if e["action"] == "run.deferred"})
+        asked = sorted(i["id"] for i in self.s.list("issues", "needs_info"))
+        pol = [e["target"] for e in reversed(audit) if e["action"] in ("policy.applied", "policy.rolled_back")]
+        return {"week": week(since), "from": fmt(since), "to": fmt(until), "merged": merged, "caught_by_eval": caught,
+                "handoffs": kinds, "triage_saved": saved, "spend": spend, "runs": len(runs),
+                "cost_per_merged": round(spend / len(merged), 4) if merged else None, "waited_for_budget": waits,
+                "waiting_for_reporter": asked, "policy_changes": pol}
+
+    def _digest(self, p):
+        d = self.digest(p["until"])
+        lines = [f"Patchbay week {d['week']}: {len(d['merged'])} PRs merged ({', '.join(d['merged']) or 'none'}), model spend ${d['spend']:.2f}"
+                 + (f", ${d['cost_per_merged']:.2f} per merged PR." if d["cost_per_merged"] else "."),
+                 f"Caught by the hidden acceptance tests: {', '.join(d['caught_by_eval']) or 'none'}.",
+                 "Handed to people: " + (", ".join(f"{n} {k}" for k, n in sorted(d["handoffs"].items())) or "none")
+                 + f"; triage saved about ${d['triage_saved']:.2f} by not running tickets bound to be handed off.",
+                 f"Waiting for the reporter: {', '.join(d['waiting_for_reporter']) or 'none'}. Policy changes: {', '.join(d['policy_changes']) or 'none'}."]
+        self.s.put("digests", d["week"], dict(d, text="\n".join(lines), at=fmt(self.s.clock())))
+        self.adapters["Slack"].call("send", channel=self.s.setting("alert_channel"), text="\n".join(lines))
+        self.emit("digest.weekly", d, ref=d["week"])
+        self.audit.record("system", "digest.sent", d["week"], {"merged": len(d["merged"]), "spend": d["spend"]})
+        return {"week": d["week"]}
+
+    # ---------------------------------------------------------------- search and exports
+    def search_runs(self, q="", outcome=None, issue=None, offset=0, limit=25):
+        q = (q or "").lower().strip()
+
+        def keep(r):
+            return (not issue or r["issue"] == issue) and (not q or q in f"{r['issue']} {r['reason']} {' '.join(r['files'])}".lower())
+        page = self.s.page("runs", outcome, keep, offset, limit)
+        page["items"] = [{k: v for k, v in r.items() if k not in ("diff", "pr_text")} for r in page["items"]]
+        return page
+
+    def export(self, what):
+        """CSV text for runs, prs, handoffs, triage or audit."""
+        import csv
+        import io
+        cols = {"runs": ["id", "issue", "mode", "at", "outcome", "reason_kind", "reason", "cost", "test_runs", "failed_test_runs", "denials", "base", "policy"],
+                "prs": ["issue", "number", "branch", "_status", "verdict", "base", "approved_by", "merged_by", "opened_at"],
+                "handoffs": ["issue", "kind", "rule", "reason", "at", "assignee", "taken_by", "note", "saved"],
+                "triage": ["issue", "decision", "rule", "reason", "estimate", "basis", "at", "policy"],
+                "audit": ["seq", "at", "actor", "role", "action", "target", "detail", "hash"]}
+        if what not in cols:
+            raise KeyError(what)
+        rows = self.audit.entries(limit=100000)[::-1] if what == "audit" else self.s.list(what)
+        buf = io.StringIO()
+        w = csv.writer(buf)
+        w.writerow([c.lstrip("_") for c in cols[what]])
+        for r in rows:
+            w.writerow([json.dumps(r.get(c), sort_keys=True) if isinstance(r.get(c), (dict, list)) else
+                        (fmt(r[c]) if c == "at" and isinstance(r.get(c), float) else r.get(c, "")) for c in cols[what]])
+        return buf.getvalue()
 
     def integrations(self):
         return [dict(a.status(), env=ENV[k]) for k, a in self.adapters.items()]
@@ -380,23 +692,38 @@ class Service:
         for iid, i in self.issues.items():
             runs = [r for r in self.s.list("runs") if r["issue"] == iid]
             pr, h = prs.get(iid), hand.get(iid)
-            state = pr["_status"] if pr else ("handoff_" + h["_status"] if h else ("queued" if not runs else "running"))
+            tri = self.s.get("triage", iid)
+            state = pr["_status"] if pr else ("handoff_" + h["_status"] if h else (i["_status"] if i["_status"] in ("needs_info", "open") and not runs else ("queued" if not runs else "running")))
             rows.append({"issue": iid, "title": i["title"], "state": state, "runs": len(runs),
-                         "cost": round(sum(r["cost"] for r in runs), 4), "pr": pr and pr["number"]})
+                         "cost": round(sum(r["cost"] for r in runs), 4), "pr": pr and pr["number"], "labels": i.get("labels", []),
+                         "triage": tri and {k: tri[k] for k in ("decision", "rule", "reason", "estimate")}})
         return rows
 
 
+def gh_payload(number, title, body, labels, action="labeled", label="agent-ok", sender="dana"):
+    """The parts of GitHub's `issues` webhook payload the service reads."""
+    return {"action": action, "label": {"name": label}, "sender": {"login": sender},
+            "issue": {"number": number, "title": title, "body": body, "labels": [{"name": x} for x in labels]}}
+
+
 def demo_run():
-    """Mon 7 to Tue 8 Dec with a fake clock. Mon 09:00: Dana labels seven issues `agent-ok`; GitHub
-    redelivers one webhook, which starts nothing. Runs go one by one against a $0.40 daily model
-    budget; the last two wait for Tuesday 07:00. GitHub times out once opening the express PR and the
-    job retries on the same branch. The hidden acceptance tests pass on three PRs. Kofi approves the
-    free-shipping fix, is refused the merge (tech lead only), and Dana merges it at 14:00. The two open
-    PRs on the same file are re-checked on the new main: the pounds PR still applies and passes; the
-    express PR no longer applies, and the agent redoes it on the new main. Tue: the lowercase-country
-    PR is green but fails its hidden acceptance test and goes to a person; Kofi is refused approving
-    it. Dana merges express, is refused merging pounds until it is re-checked on the newer main, then
-    merges it. Kofi and Dana take the hand-offs; Kofi is refused raising the budget; Lena raises it."""
+    """Mon 7 Dec to Mon 14 Dec with a fake clock.
+
+    Mon 09:00 Dana labels seven issues `agent-ok`; GitHub redelivers one webhook, which starts nothing.
+    Triage hands the CI ticket (SC-104) and the `.env` ticket (SC-106) to a person before any spend.
+    The first run hits a runner image without pytest; the job retries five minutes later and the agent
+    is not blamed. Runs go one by one against a $0.40 daily budget on per-issue estimates; what doesn't
+    fit waits for Tuesday 07:00. GitHub times out once opening the express PR and the job retries on the
+    same branch. A reporter opens SC-108 with no expected result and gets a question instead of a run;
+    SC-109 asks to pin a dependency and goes to a person. Kofi approves the free-shipping fix, is refused
+    the merge, and Dana merges it at 14:00; PRs on the same file are re-checked and redone on the new
+    main. Tue: the lowercase-country PR passes its own tests and fails the hidden acceptance test;
+    Dana merges the pounds and express PRs (refused once until the re-check ran). The hand-offs are
+    taken. In the policy lab Ari's change that would let the agent read `.env` is refused by the floor;
+    Dana previews "stop after 2 failed test runs", sees no right call lost and a cheaper SC-105, and
+    applies it as v2. Lena raises the budget. Mon 14 Dec 08:00 the weekly digest goes to Slack and the
+    team's webhook."""
+    from . import workspace
     from .platform import logs
     logs.setup()
     clock = [float(T0)]
@@ -415,40 +742,79 @@ def demo_run():
     def attempt(fn, *a):
         try:
             return fn(*a)
-        except (Forbidden, KeyError) as e:
+        except (Forbidden, KeyError, ValueError) as e:
             log.info("refused", extra={"ctx": {"action": fn.__name__, "why": str(e)}})
 
-    def until(ts):
+    def until(ts, tick=False):
         while clock[0] < ts:
             svc.jobs.run_due()
+            if tick:
+                svc.tick()
             clock[0] += 60
         svc.jobs.run_due()
 
+    svc.update_setting("ari", "webhook_url", "https://hooks.example.test/patchbay")
     until(at(7, 9))
-    for n, iid in enumerate(["SC-101", "SC-102", "SC-103", "SC-104", "SC-105", "SC-106", "SC-107"]):
+    for n, iid in enumerate(["SC-101", "SC-102", "SC-103", "SC-104", "SC-105", "SC-106"]):
         svc.issue_labelled(iid, "agent-ok", f"d-7a{n + 1}")
     svc.issue_labelled("SC-101", "agent-ok", "d-7a1")  # GitHub redelivers the first webhook
+    until(at(7, 9, 10))
+    svc.issue_labelled("SC-107", "agent-ok", "d-7a7")
+    until(at(7, 9, 20))
+    svc.github_event("issues", gh_payload(108, "Shipping is wrong sometimes", "A customer complained about the shipping on their order.",
+                                          ["bug", "agent-ok"], sender="mira"), "gh-108-1")
+    svc.github_event("issues", gh_payload(109, "Pin pytest to 8.x in requirements.txt",
+                                          "requirements.txt should pin pytest>=8,<9 so CI stops picking up betas.", ["chore", "agent-ok"]), "gh-109-1")
+    svc.github_event("issues", gh_payload(109, "Pin pytest to 8.x in requirements.txt",
+                                          "requirements.txt should pin pytest>=8,<9 so CI stops picking up betas.", ["chore", "agent-ok"]), "gh-109-1")
     until(at(7, 11))
     attempt(svc.approve, "lena", "SC-101")
     svc.approve("kofi", "SC-101")
     attempt(svc.merge, "kofi", "SC-101")
     until(at(7, 14))
     svc.merge("dana", "SC-101")
+    until(at(8, 6, 59))
+    clock[0] = float(at(8, 7))
+    broken = workspace.RUNNER  # Tue 07:00: a runner image without pytest is live for the first run of the day
+    workspace.RUNNER = [sys.executable, "-c", "import sys; sys.stderr.write('No module named pytest'); sys.exit(1)"]
+    try:
+        svc.jobs.run_due(limit=1)
+    finally:
+        workspace.RUNNER = broken
     until(at(8, 10))
     attempt(svc.approve, "kofi", "SC-107")
-    svc.approve("kofi", "SC-103")
-    svc.approve("kofi", "SC-102")
-    svc.merge("dana", "SC-103")
+    for iid in ("SC-103", "SC-102"):
+        if svc.pr(iid) and svc.pr(iid)["status"] == "ready":
+            svc.approve("kofi", iid)
+    attempt(svc.merge, "dana", "SC-103")
     attempt(svc.merge, "dana", "SC-102")
     until(at(8, 10, 30))
-    svc.approve("kofi", "SC-102")
-    svc.merge("dana", "SC-102")
+    for iid in ("SC-102", "SC-103"):
+        if svc.pr(iid)["status"] == "ready":
+            svc.approve("kofi", iid)
+        if svc.pr(iid)["status"] == "approved":
+            attempt(svc.merge, "dana", iid)
+        until(svc.s.clock() + 300)
     until(at(8, 11))
-    svc.take("kofi", "SC-105", "Use Decimal with ROUND_HALF_UP; the agent tried round(), formatting and ceil.")
-    svc.take("dana", "SC-104", "Applied the one-line change to the workflow by hand.")
-    svc.take("dana", "SC-106", "Carrier key goes in the secret store first; then a plain ticket.")
-    svc.take("kofi", "SC-107", "Strip the code before lowercasing; add the ' de ' case.")
+    notes = {"SC-105": ("kofi", "Use Decimal with ROUND_HALF_UP; the agent tried round(), formatting and ceil."),
+             "SC-104": ("dana", "Applied the one-line change to the workflow by hand."),
+             "SC-106": ("dana", "Carrier key goes in the secret store first; then a plain ticket."),
+             "SC-107": ("kofi", "Strip the code before lowercasing; add the ' de ' case."),
+             "SC-109": ("dana", "Pinned in the same PR as the CI bump.")}
+    for iid, (who_, note) in notes.items():
+        attempt(svc.take, who_, iid, note)
     attempt(svc.update_setting, "kofi", "daily_budget", 1.0)
+    attempt(svc.update_setting, "lena", "daily_budget", "lots")
+    until(at(8, 11, 30))
+    attempt(svc.preview_policy, "ari", {"denied_paths": ["**/*.pem"]}, "let the agent read .env for the carrier ticket")
+    attempt(svc.preview_policy, "kofi", {"max_failed_test_runs": 2}, "")
+    ci = svc.preview_policy("ari", {"protected_paths": ["pyproject.toml", "requirements*.txt"],
+                                    "allowed_write_paths": ["src/**", "tests/**", "docs/**", ".github/**"]}, "let the agent change CI workflows")
+    tight = svc.preview_policy("dana", {"max_failed_test_runs": 2}, "stop float-trap loops one attempt earlier")
+    attempt(svc.apply_policy, "ari", ci["token"])
+    svc.apply_policy("dana", tight["token"])
+    attempt(svc.apply_policy, "dana", ci["token"])  # made on v1; the policy is v2 now
     until(at(8, 12))
     svc.update_setting("lena", "daily_budget", 0.60)
+    until(at(14, 8, 5), tick=True)
     return svc
