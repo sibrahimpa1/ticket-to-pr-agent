@@ -19,7 +19,7 @@ class Audit:
         with self.s.lock:
             last = self.s.x("SELECT hash FROM audit ORDER BY seq DESC LIMIT 1").fetchone()
             prev = last[0] if last else GENESIS
-            at = self.s.clock()
+            at = float(self.s.clock())  # REAL in the table; an int clock would hash differently on verify
             d = json.dumps(detail or {}, sort_keys=True, ensure_ascii=False)
             h = _hash(prev, at, actor, role, action, target, d)
             self.s.x("INSERT INTO audit (at, actor, role, action, target, detail, prev_hash, hash) VALUES (?,?,?,?,?,?,?,?)",

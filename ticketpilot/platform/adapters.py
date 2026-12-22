@@ -59,7 +59,30 @@ class Live(Adapter):
 
 
 def pick(name, env, mock, live_cls=None):
-    """Live client when PRODUCT_LIVE=1 and its credentials exist, otherwise the mock."""
-    if os.environ.get("PRODUCT_LIVE") == "1" and live_cls and all(os.environ.get(e) for e in env):
+    """Live client when PATCHBAY_LIVE=1 and its credentials exist, otherwise the mock."""
+    if os.environ.get("PATCHBAY_LIVE") == "1" and live_cls and all(os.environ.get(e) for e in env):
         return live_cls(name, env)
     return mock
+
+
+class LivePost(Live):
+    """Slack incoming webhooks and the team's own endpoint are both one JSON POST."""
+
+    def request(self, op, **kw):  # pragma: no cover - needs a network and credentials
+        import json
+        import urllib.request
+        url, body, headers = self.build(op, kw)
+        raw = body if isinstance(body, bytes) else json.dumps(body).encode()
+        req = urllib.request.Request(url, data=raw, headers={"Content-Type": "application/json", **headers})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return {"ok": True, "status": r.status}
+
+
+class LiveSlack(LivePost):
+    def build(self, op, kw):
+        return os.environ["SLACK_WEBHOOK_URL"], {"text": kw["text"], **({"blocks": kw["blocks"]} if kw.get("blocks") else {})}, {}
+
+
+class LiveHook(LivePost):
+    def build(self, op, kw):
+        return kw["url"], kw["body"].encode(), {"X-Patchbay-Signature": kw["signature"]}

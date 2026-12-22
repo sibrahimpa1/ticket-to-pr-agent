@@ -10,6 +10,27 @@ import tempfile
 from pathlib import Path
 
 IGNORE = shutil.ignore_patterns("__pycache__", ".pytest_cache", "*.pyc")
+# The command that runs the tests. Tests can point it elsewhere to drill a broken runner.
+RUNNER = [sys.executable, "-m", "pytest"]
+
+
+class RunnerUnavailable(RuntimeError):
+    """The test runner itself could not run (not installed, crashed, timed out). Not the change's fault:
+    the run is retried as a job instead of counting as a failed attempt by the agent."""
+
+
+def runner_problem(returncode: int, stdout: str, stderr: str) -> str | None:
+    """Why a test run says nothing about the code, or None if its result counts.
+    pytest exit codes: 0 passed, 1 tests failed, 2 interrupted (e.g. a collection error in the
+    change), 3 internal error, 4 usage error, 5 no tests collected."""
+    text = stdout + stderr
+    if "No module named pytest" in text:
+        return "pytest is not installed in the runner"
+    if returncode == 3:
+        return "pytest crashed with an internal error"
+    if returncode == 4:
+        return "pytest could not start (usage error)"
+    return None
 
 
 class Workspace:
@@ -80,9 +101,18 @@ class Workspace:
         return files, lines
 
     def run_tests(self, target: str = "tests", timeout: int = 120) -> dict:
-        proc = subprocess.run(
-            [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", target],
-            cwd=self.root, capture_output=True, text=True, timeout=timeout)
+        """Run the tests for real. A runner that can't run raises RunnerUnavailable."""
+        try:
+            proc = subprocess.run(
+                [*RUNNER, "-q", "-p", "no:cacheprovider", target],
+                cwd=self.root, capture_output=True, text=True, timeout=timeout)
+        except FileNotFoundError as exc:
+            raise RunnerUnavailable(f"test runner not found: {exc}") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise RunnerUnavailable(f"test run timed out after {timeout}s") from exc
+        problem = runner_problem(proc.returncode, proc.stdout, proc.stderr)
+        if problem:
+            raise RunnerUnavailable(problem)
         # Timings and the temp path change on every run; drop them so results compare and the page rebuilds the same.
         out = re.sub(r" in \d+\.\d+s", "", proc.stdout.replace(str(self.root) + "/", ""))
         lines = [line for line in out.strip().splitlines() if line.strip()]

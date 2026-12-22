@@ -1,5 +1,5 @@
-"""SQLite store. One schema file, applied in order; the same SQL runs on Postgres with the
-types noted in schema comments. Records are JSON documents in typed collections, so each product
+"""SQLite store. Numbered migrations, each applied once and recorded in schema_migrations; the
+same SQL runs on Postgres with the types noted in schema comments. Records are JSON documents in typed collections, so each product
 keeps its own domain model and still gets history, search by status and a single backup file."""
 import json
 import os
@@ -26,6 +26,18 @@ SCHEMA = [
     "CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)",
 ]
 
+# Each migration runs once, in order, inside a transaction. Never edit one that has shipped; add the next.
+MIGRATIONS = [
+    (1, SCHEMA),
+    (2, ["""CREATE TABLE IF NOT EXISTS api_keys (
+            id TEXT PRIMARY KEY, user_id TEXT NOT NULL, label TEXT, key_hash TEXT NOT NULL UNIQUE,
+            created_at REAL NOT NULL, last_used_at REAL, revoked_at REAL, revoked_by TEXT)""",
+         "CREATE INDEX IF NOT EXISTS api_keys_user ON api_keys (user_id)"]),
+    (3, ["CREATE INDEX IF NOT EXISTS records_updated ON records (collection, updated_at)",
+         "CREATE INDEX IF NOT EXISTS audit_action ON audit (action, seq)"]),
+]
+SCHEMA_VERSION = MIGRATIONS[-1][0]
+
 
 class Conflict(Exception):
     """Someone else saved the record first."""
@@ -42,11 +54,30 @@ class Store:
         self.migrate()
 
     def migrate(self):
+        """Apply every migration not yet recorded. Returns the versions applied now."""
+        applied = []
         with self.lock:
-            for sql in SCHEMA:
-                self.db.execute(sql)
-            if not self.db.execute("SELECT 1 FROM schema_version").fetchone():
-                self.db.execute("INSERT INTO schema_version VALUES (?)", (len(SCHEMA),))
+            self.db.execute("CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at REAL NOT NULL)")
+            done = {r[0] for r in self.db.execute("SELECT version FROM schema_migrations")}
+            for version, statements in MIGRATIONS:
+                if version in done:
+                    continue
+                self.db.execute("BEGIN")
+                try:
+                    for sql in statements:
+                        self.db.execute(sql)
+                    self.db.execute("INSERT INTO schema_migrations VALUES (?,?)", (version, self.clock()))
+                    self.db.execute("DELETE FROM schema_version")
+                    self.db.execute("INSERT INTO schema_version VALUES (?)", (version,))
+                    self.db.execute("COMMIT")
+                except Exception:
+                    self.db.execute("ROLLBACK")
+                    raise
+                applied.append(version)
+        return applied
+
+    def schema_version(self):
+        return self.x("SELECT MAX(version) FROM schema_migrations").fetchone()[0]
 
     def x(self, sql, args=()):
         with self.lock:
@@ -76,6 +107,19 @@ class Store:
             q, a = q + " AND status=?", a + [status]
         rows = self.x(q + " ORDER BY created_at, id LIMIT ?", a + [limit]).fetchall()
         return [dict(json.loads(r["data"]), _status=r["status"], _version=r["version"]) for r in rows]
+
+    def page(self, collection, status=None, where=None, offset=0, limit=25, newest_first=True):
+        """One page of a collection, filtered by status and an optional predicate on the record.
+        Returns {items, total, offset, limit, next}; next is the offset of the following page or None."""
+        rows = self.list(collection, status, limit=100000)
+        if where:
+            rows = [r for r in rows if where(r)]
+        if newest_first:
+            rows.reverse()
+        offset, limit = max(0, int(offset)), max(1, min(int(limit), 200))
+        items = rows[offset:offset + limit]
+        nxt = offset + limit if offset + limit < len(rows) else None
+        return {"items": items, "total": len(rows), "offset": offset, "limit": limit, "next": nxt}
 
     def counts(self, collection):
         return {r[0] or "none": r[1] for r in self.x("SELECT status, COUNT(*) FROM records WHERE collection=? GROUP BY status", (collection,))}
