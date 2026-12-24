@@ -313,3 +313,9 @@ def test_the_worker_stops_between_jobs():
     stops = iter([False, True])
     assert len(svc.jobs.run_due(stop=lambda: next(stops))) == 1 and svc.jobs.counts()["queued"] == 1
     svc.close()
+
+
+def test_the_image_has_every_file_the_service_reads():
+    from conftest import ROOT
+    copied = {word.strip("./") for line in (ROOT / "Dockerfile").read_text().splitlines() if line.startswith("COPY") for word in line.split()[1:-1]}
+    assert {"ticketpilot", "policy.json", "review.json", "issues", "recordings", "sample_repo", "evals"} <= copied
