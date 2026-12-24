@@ -1,6 +1,7 @@
 """SQLite store. Numbered migrations, each applied once and recorded in schema_migrations; the
 same SQL runs on Postgres with the types noted in schema comments. Records are JSON documents in typed collections, so each product
 keeps its own domain model and still gets history, search by status and a single backup file."""
+import contextlib
 import json
 import os
 import sqlite3
@@ -35,6 +36,8 @@ MIGRATIONS = [
          "CREATE INDEX IF NOT EXISTS api_keys_user ON api_keys (user_id)"]),
     (3, ["CREATE INDEX IF NOT EXISTS records_updated ON records (collection, updated_at)",
          "CREATE INDEX IF NOT EXISTS audit_action ON audit (action, seq)"]),
+    (4, ["ALTER TABLE jobs ADD COLUMN lease_until REAL",  # a running job without a lease belongs to a worker that is gone
+         "ALTER TABLE jobs ADD COLUMN claim TEXT"]),
 ]
 SCHEMA_VERSION = MIGRATIONS[-1][0]
 
@@ -48,9 +51,12 @@ class Store:
         self.path, self.clock = path, clock
         if path != ":memory:":
             os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-        self.db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
+        self.db = sqlite3.connect(path, check_same_thread=False, isolation_level=None, timeout=20)
         self.db.row_factory = sqlite3.Row
         self.lock = threading.RLock()
+        self._depth = 0
+        if path != ":memory:":
+            self.db.execute("PRAGMA journal_mode=WAL")  # the API reads while the worker writes
         self.migrate()
 
     def migrate(self):
@@ -76,6 +82,25 @@ class Store:
                 applied.append(version)
         return applied
 
+    @contextlib.contextmanager
+    def tx(self):
+        """All or nothing, and nobody else writes in between: the API and the worker are two processes on
+        one database. Nested calls join the outer transaction."""
+        with self.lock:
+            if self._depth == 0:
+                self.db.execute("BEGIN IMMEDIATE")
+            self._depth += 1
+            try:
+                yield self
+            except BaseException:
+                self._depth -= 1
+                if self._depth == 0:
+                    self.db.execute("ROLLBACK")
+                raise
+            self._depth -= 1
+            if self._depth == 0:
+                self.db.execute("COMMIT")
+
     def schema_version(self):
         return self.x("SELECT MAX(version) FROM schema_migrations").fetchone()[0]
 
@@ -85,10 +110,13 @@ class Store:
 
     # records
     def put(self, collection, id, data, status=None, expect_version=None):
+        """expect_version: save only if this is still the stored version; 0 means it must not exist yet."""
         now = self.clock()
-        with self.lock:
+        with self.tx():
             row = self.db.execute("SELECT version FROM records WHERE collection=? AND id=?", (collection, id)).fetchone()
             if row is None:
+                if expect_version:
+                    raise Conflict(f"{collection}/{id} is gone (you had version {expect_version})")
                 self.db.execute("INSERT INTO records VALUES (?,?,?,?,1,?,?)", (collection, id, status, json.dumps(data), now, now))
                 return 1
             if expect_version is not None and row["version"] != expect_version:

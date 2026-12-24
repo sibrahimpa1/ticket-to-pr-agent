@@ -11,7 +11,7 @@ import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .policy import Policy
+from .policy import Policy, normalize
 from .pr import draft_pr
 from .workspace import Workspace
 
@@ -93,21 +93,38 @@ def run_ticket(issue: dict, model, policy: Policy, ws: Workspace) -> RunResult:
         if tool == "read":
             decision = policy.check_read(step["path"])
             if decision.allowed:
-                ev["result"] = (f"{len(ws.read(step['path']).splitlines())} lines"
-                                if ws.exists(step["path"]) else "file not found")
+                try:
+                    ev["result"] = (f"{len(ws.read(step['path']).splitlines())} lines"
+                                    if ws.exists(step["path"]) else "file not found")
+                except (ValueError, OSError) as exc:  # a symbolic link or a binary file
+                    ev["decision"], ev["result"] = "error", "not a text file" if isinstance(exc, UnicodeDecodeError) else str(exc)
+                    continue
         elif tool in ("edit", "write"):
             path = step["path"]
+            decision = policy.check_write(path, "")  # the path first: a refused file is not even opened
+            if not decision.allowed:
+                ev["decision"], ev["rule"], ev["result"] = "denied", decision.rule, decision.reason
+                res.denials += 1
+                if res.denials >= policy.max_denials:
+                    return stop("escalated", "guardrail", f"{res.denials} actions blocked by policy: handed to a person")
+                continue
             try:
                 new = step["content"] if tool == "write" else ws.preview_edit(path, step["old"], step["new"])
-            except (ValueError, FileNotFoundError) as exc:
+            except (ValueError, OSError) as exc:
                 ev["decision"], ev["result"] = "error", str(exc)
                 continue
             decision = policy.check_write(path, new)
+            try:
+                if decision.allowed:
+                    path = normalize(path)
+                    files, lines = Workspace.diff_stats(ws.diff(extra={path: new}))
+                    decision = policy.check_change_size(files, lines)
+                if decision.allowed:
+                    ws.write(path, new)
+            except (ValueError, OSError) as exc:
+                ev["decision"], ev["result"] = "error", str(exc)
+                continue
             if decision.allowed:
-                files, lines = Workspace.diff_stats(ws.diff(extra={path: new}))
-                decision = policy.check_change_size(files, lines)
-            if decision.allowed:
-                ws.write(path, new)
                 green_since_last_edit = False
                 ev["result"] = f"{path} updated"
         elif tool == "bash":
@@ -116,6 +133,8 @@ def run_ticket(issue: dict, model, policy: Policy, ws: Workspace) -> RunResult:
                 run = ws.run_tests()
                 res.test_runs += 1
                 ev["result"], ev["passed"], ev["output"] = run["summary"], run["passed"], run["output"]
+                if run["blocked"]:
+                    ev["blocked"] = run["blocked"]
                 green_since_last_edit = run["passed"]
                 if not run["passed"]:
                     res.failed_test_runs += 1

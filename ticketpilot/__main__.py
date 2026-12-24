@@ -92,22 +92,32 @@ def cmd_eval(args) -> int:
 
 
 def cmd_worker(args) -> int:
+    """Until SIGTERM or Ctrl-C. A stop signal lets the job in hand finish; the rest stays queued."""
+    import logging
     import os
-    import time as _t
+    import signal
+    import threading
+    from .platform.adapters import from_env
     from .platform.logs import setup
     from .platform.store import Store
-    from .service import Service
-    import sys as _s
-    setup(stream=_s.stdout)
-    svc = Service(Store(os.environ.get("PATCHBAY_DB", "var/service.db")), webhook_secret=os.environ.get("PATCHBAY_WEBHOOK_SECRET"))
+    from .service import ENV, Service
+    setup(stream=sys.stdout)
+    stop = threading.Event()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda *_: stop.set())
+    svc = Service(Store(os.environ.get("PATCHBAY_DB", "var/service.db")), from_env(ENV), webhook_secret=os.environ.get("PATCHBAY_WEBHOOK_SECRET"))
     try:
-        while True:
-            svc.tick()
-            svc.jobs.run_due()
+        while not stop.is_set():
+            try:
+                svc.tick()
+                svc.jobs.run_due(stop=stop.is_set)
+            except Exception:  # noqa: BLE001 - a locked database or a bad tick must not end the worker
+                if args.once:
+                    raise
+                logging.getLogger("ticketpilot").exception("worker loop failed, trying again")
             if args.once:
-                return 0
-            _t.sleep(args.interval)
-    except KeyboardInterrupt:
+                break
+            stop.wait(args.interval)
         return 0
     finally:
         svc.close()

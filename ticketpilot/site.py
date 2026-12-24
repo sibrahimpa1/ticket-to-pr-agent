@@ -71,7 +71,7 @@ def build(card: dict, out: Path, root: Path = ROOT) -> Path:
     from .evals import triage_eval
     setup = {f: (root / "team-setup" / f).read_text() for f in SETUP_FILES}
     card = dict(card, triage_eval=triage_eval(root))
-    data = json.dumps({"card": card, "setup": setup, "svc": svc_payload()}).replace("</", "<\\/")
+    data = json.dumps({"card": card, "setup": setup, "svc": svc_payload()}).replace("<", "\\u003c")  # no text in the data can end or open a script
     html = (TEMPLATE.replace("/*__GATE__*/", (WEB / "gate.js").read_text())
             .replace("/*__CSS__*/", (WEB / "style.css").read_text())
             .replace("/*__APP__*/", (WEB / "app.js").read_text())

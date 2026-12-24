@@ -3,7 +3,7 @@
     pip install "fastapi<0.130" "uvicorn<0.40"
     PATCHBAY_SERVICE=1 PATCHBAY_DB=var/service.db PATCHBAY_BOOTSTRAP_KEY=pb_... uvicorn ticketpilot.api:app --port 8000
 
-Every call except the GitHub webhook and /api/health needs `Authorization: Bearer pb_...`. A key
+Every call except the GitHub webhook, /api/live and /api/health needs `Authorization: Bearer pb_...`. A key
 belongs to a user and carries that user's role. Keys are stored hashed and rate limited per key
 (`rate_per_minute`, 429 with Retry-After). `X-User` is accepted only when PATCHBAY_TRUST_X_USER=1, for
 local development behind your own SSO proxy.
@@ -17,31 +17,83 @@ local development behind your own SSO proxy.
     POST /api/handoffs/{id}/take {note}          tech lead or developer; If-Match
     GET  /api/policy, POST /api/policy/preview {changes, note}, POST /api/policy/apply {token}, POST /api/policy/rollback {version}
     GET  /api/export/{runs|prs|handoffs|triage|audit}.csv
-    GET  /api/jobs, /api/errors, /api/audit?action=&offset=&limit=, /api/logs, /api/keys, /api/health
+    GET  /api/jobs, /api/errors, /api/audit?action=&offset=&limit=, /api/logs, /api/keys, /api/status
+    GET  /api/live, /api/health                  no key: the process is up; the database, main and the audit chain are sound
     POST /api/errors/{job}/retry|drop, PUT /api/settings/{key}, POST /api/keys {user, label}, DELETE /api/keys/{id}, POST /api/worker/run
 """
 from __future__ import annotations
 
 import json
+import logging
 import os
+import sys
 
 try:
     from fastapi import Body, FastAPI, Header, HTTPException, Query, Request, Response
 except ImportError:  # pragma: no cover
     FastAPI = None
 
+from . import sandbox
 from .platform import webhooks
 from .platform.auth import Forbidden
 from .platform.ratelimit import RateLimiter
 from .platform.store import Conflict
-from .service import Service, day
+from .service import ENV, Service, day
+
+log = logging.getLogger("ticketpilot")
+
+
+MAX_BODY = 1_000_000  # GitHub's issues events are far smaller
+HEADERS = [(b"x-content-type-options", b"nosniff"), (b"x-frame-options", b"DENY"), (b"referrer-policy", b"no-referrer"),
+           (b"cache-control", b"no-store"), (b"content-security-policy", b"default-src 'none'; frame-ancestors 'none'")]
+
+
+class Shell:
+    """Around every request: a body limit that holds without a Content-Length, and the security headers."""
+
+    def __init__(self, app, limit=MAX_BODY):
+        self.app, self.limit = app, limit
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        chunks, size = [], 0
+        declared = dict(scope["headers"]).get(b"content-length", b"0")
+        too_big = not declared.isdigit() or int(declared) > self.limit
+        while not too_big:  # read the body first, so no handler sees part of one
+            m = await receive()
+            if m["type"] != "http.request":
+                return None
+            chunks.append(m.get("body", b""))
+            size += len(chunks[-1])
+            too_big = size > self.limit
+            if not m.get("more_body"):
+                break
+
+        async def shielded(m):
+            if m["type"] == "http.response.start":
+                have = {k.lower() for k, _ in m["headers"]}
+                m = dict(m, headers=[*m["headers"], *[h for h in HEADERS if h[0] not in have]])
+            await send(m)
+        if too_big:
+            await shielded({"type": "http.response.start", "status": 413, "headers": [(b"content-type", b"application/json")]})
+            return await send({"type": "http.response.body", "body": b'{"detail":"The body is too large."}'})
+        sent = []
+
+        async def replay():
+            if sent:
+                return await receive()
+            sent.append(1)
+            return {"type": "http.request", "body": b"".join(chunks), "more_body": False}
+        return await self.app(scope, replay, shielded)
 
 
 def make_app(svc, secret=None, trust_x_user=False, demo=False):
     """secret: the GitHub webhook secret. Without one, deliveries are refused unless demo=True."""
     from .platform.logs import RECENT
 
-    app = FastAPI(title="Patchbay", version="3.0")
+    app = FastAPI(title="Patchbay", version="4.0", docs_url=None, redoc_url=None, openapi_url=None)
+    app.add_middleware(Shell)
     limiter = RateLimiter(lambda: int(svc.s.setting("rate_per_minute")), svc.s.clock)
 
     def guard(fn, *a, **kw):
@@ -99,7 +151,7 @@ def make_app(svc, secret=None, trust_x_user=False, demo=False):
             body = json.loads(raw or b"{}")
         except ValueError:
             raise HTTPException(400, "Body is not JSON.")
-        return guard(svc.github_event, x_github_event, body, x_github_delivery)
+        return guard(svc.github_event, x_github_event, body, x_github_delivery[:100])
 
     @app.get("/api/board")
     def board(authorization: str = A, x_user: str = X):
@@ -107,7 +159,7 @@ def make_app(svc, secret=None, trust_x_user=False, demo=False):
         return svc.board()
 
     @app.get("/api/issues")
-    def issues(status: str = "", q: str = "", offset: int = 0, limit: int = Query(25, le=200), authorization: str = A, x_user: str = X):
+    def issues(status: str = "", q: str = "", offset: int = Query(0, ge=0), limit: int = Query(25, ge=1, le=200), authorization: str = A, x_user: str = X):
         user(authorization, x_user)
         ql = q.lower()
         return svc.s.page("issues", status or None, lambda i: not ql or ql in (i["title"] + " " + i.get("body", "")).lower(), offset, limit, newest_first=False)
@@ -118,7 +170,7 @@ def make_app(svc, secret=None, trust_x_user=False, demo=False):
         return svc.s.list("triage", decision or None)
 
     @app.get("/api/runs")
-    def runs(q: str = "", outcome: str = "", issue: str = "", offset: int = 0, limit: int = Query(25, le=200),
+    def runs(q: str = "", outcome: str = "", issue: str = "", offset: int = Query(0, ge=0), limit: int = Query(25, ge=1, le=200),
              authorization: str = A, x_user: str = X):
         user(authorization, x_user)
         return svc.search_runs(q, outcome or None, issue or None, offset, limit)
@@ -248,7 +300,7 @@ def make_app(svc, secret=None, trust_x_user=False, demo=False):
         return {"revoked": key_id}
 
     @app.get("/api/audit")
-    def audit(action: str = "", offset: int = 0, limit: int = Query(50, le=500), authorization: str = A, x_user: str = X):
+    def audit(action: str = "", offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=500), authorization: str = A, x_user: str = X):
         user(authorization, x_user)
         rows = [e for e in svc.audit.entries(limit=100000) if not action or e["action"] == action]
         return {"entries": rows[offset:offset + limit], "total": len(rows), "next": offset + limit if offset + limit < len(rows) else None,
@@ -259,25 +311,43 @@ def make_app(svc, secret=None, trust_x_user=False, demo=False):
         user(authorization, x_user)
         return list(RECENT)
 
+    @app.get("/api/live")
+    def live():
+        return {"ok": True}
+
     @app.get("/api/health")
-    def health():
-        return {"ok": True, "schema": svc.s.schema_version(), "main": svc.sync_main(), "policy": svc.active_policy()["version"],
-                "jobs": svc.jobs.counts(), "audit": svc.audit.verify(), "integrations": svc.integrations()}
+    def health(response: Response):
+        """Ready to serve: the database answers, main can be rebuilt and the audit chain holds. No key needed,
+        so it names no integration, job or user."""
+        try:
+            chain = svc.audit.verify()
+            body = {"ok": chain["ok"], "schema": svc.s.schema_version(), "main": svc.sync_main(), "policy": svc.active_policy()["version"], "audit": chain}
+        except Exception:  # noqa: BLE001
+            log.exception("health check failed")
+            body = {"ok": False}
+        response.status_code = 200 if body["ok"] else 503
+        return body
+
+    @app.get("/api/status")
+    def status(authorization: str = A, x_user: str = X):
+        user(authorization, x_user)
+        return {"jobs": svc.jobs.counts(), "integrations": svc.integrations(), "sandbox": sandbox.level()}
 
     return app
 
 
 def _service():
+    from .platform.adapters import from_env
     from .platform.logs import setup
     from .platform.store import Store
-    setup()
-    os.makedirs("var", exist_ok=True)
-    svc = Service(store=Store(os.environ.get("PATCHBAY_DB", "var/service.db")), webhook_secret=os.environ.get("PATCHBAY_WEBHOOK_SECRET"))
+    setup(stream=sys.stdout)
+    demo = os.environ.get("PATCHBAY_DEMO") == "1"
+    svc = Service(store=Store(os.environ.get("PATCHBAY_DB", "var/service.db")), adapters=from_env(ENV),
+                  webhook_secret=os.environ.get("PATCHBAY_WEBHOOK_SECRET"))
     boot = os.environ.get("PATCHBAY_BOOTSTRAP_KEY")
     if boot and not svc.keys.resolve(boot):
         svc.keys.issue("ari", "bootstrap", actor="system", token=boot)
-    return make_app(svc, os.environ.get("GITHUB_WEBHOOK_SECRET"), os.environ.get("PATCHBAY_TRUST_X_USER") == "1",
-                    demo=os.environ.get("PATCHBAY_DEMO") == "1")
+    return make_app(svc, os.environ.get("GITHUB_WEBHOOK_SECRET"), os.environ.get("PATCHBAY_TRUST_X_USER") == "1", demo=demo)
 
 
 app = _service() if FastAPI and os.environ.get("PATCHBAY_SERVICE") == "1" else None

@@ -13,6 +13,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 
+CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+TOKEN = re.compile(r"""(?:"[^"]*"|'[^']*'|[^\s"'])+""")
+# pytest options the agent may use. Everything else is refused: -p and -c load code, --basetemp deletes a
+# folder, --junitxml and -o write files, --rootdir and --confcutdir move the root.
+PYTEST_FLAGS = {"-q", "-qq", "-v", "-vv", "-x", "-s", "-l", "--lf", "--ff", "--exitfirst"}
+PYTEST_VALUES = {"-k", "-m", "--maxfail", "--tb", "--durations"}
+
+
 @dataclass
 class Decision:
     allowed: bool
@@ -30,7 +38,7 @@ class Decision:
 
 def normalize(path: str) -> str | None:
     """Repo-relative POSIX path, or None if it escapes the repo."""
-    if not path or path.startswith("/") or path.startswith("~"):
+    if not path or path.startswith("/") or path.startswith("~") or CONTROL.search(path):
         return None
     norm = posixpath.normpath(path.replace("\\", "/"))
     if norm == ".." or norm.startswith("../"):
@@ -67,9 +75,10 @@ class Policy:
         known = {k: v for k, v in data.items() if k in cls.__dataclass_fields__}
         return cls(**known)
 
+    # Denied and protected paths are compared without case: on macOS and Windows .ENV opens .env.
     def _denied(self, path: str) -> str | None:
         for pattern in self.denied_paths:
-            if matches(path, pattern):
+            if matches(path.lower(), pattern.lower()):
                 return pattern
         return None
 
@@ -90,7 +99,7 @@ class Policy:
         if hit:
             return Decision.deny("denied-path", f"{norm} matches the denied path {hit}")
         for pattern in self.protected_paths:
-            if matches(norm, pattern):
+            if matches(norm.lower(), pattern.lower()):
                 return Decision.deny("protected-path", f"{norm} is protected ({pattern}): a person makes this change")
         if not any(matches(norm, p) for p in self.allowed_write_paths):
             allowed = ", ".join(self.allowed_write_paths)
@@ -102,11 +111,40 @@ class Policy:
 
     def check_command(self, command: str) -> Decision:
         cmd = command.strip()
+        if CONTROL.search(cmd):
+            return Decision.deny("shell-chaining", "a command is one line")
         if any(re.search(p, cmd) for p in self.allowed_commands):
-            if any(ch in cmd for ch in ";|&`$<>"):
+            if any(ch in cmd for ch in ";|&`$<>\\"):
                 return Decision.deny("shell-chaining", "chained or redirected commands are not allowed")
-            return Decision.allow()
+            return self._pytest_args(cmd)
         return Decision.deny("command", f"`{cmd}` is not an allowed command")
+
+    def _pytest_args(self, cmd: str) -> Decision:
+        """Allow known options and paths inside the repo; refuse any other argument."""
+        if TOKEN.sub("", cmd).strip():
+            return Decision.deny("command-args", "a quote is not closed")
+        words = [re.sub(r"[\"']", "", w) for w in TOKEN.findall(cmd)]
+        if words[:3] == ["python", "-m", "pytest"]:
+            words = words[3:]
+        elif words[:1] == ["pytest"]:
+            words = words[1:]
+        else:
+            return Decision.deny("command", f"`{cmd}` is not an allowed command")
+        value = False
+        for w in words:
+            if value:
+                value = False
+            elif w in PYTEST_FLAGS or w.split("=")[0] in PYTEST_VALUES and "=" in w:
+                pass
+            elif w in PYTEST_VALUES:
+                value = True
+            elif w.startswith("-"):
+                return Decision.deny("command-args", f"{w} is not an allowed pytest option")
+            else:
+                read = self.check_read(w.split("::")[0])
+                if not read.allowed:
+                    return Decision.deny("command-args", read.reason)
+        return Decision.allow()
 
     def check_change_size(self, files_changed: int, diff_lines: int) -> Decision:
         if files_changed > self.max_files_changed:

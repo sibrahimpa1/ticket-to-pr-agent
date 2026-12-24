@@ -125,7 +125,22 @@ The scorecard is one evaluation; a team's queue runs every day. The service runs
   - Migrations are numbered.
   - Every action and refusal goes into a hash-chained audit log.
   - Runs are paged and searchable, with CSV exports of runs, PRs, hand-offs, triage and the audit log.
-- **Adapters.** GitHub, Claude, Slack and the webhook endpoint are interfaces with a mock (for the demo, tests and failure drills) and a live client that reads its credentials from the environment.
+- **Adapters.** GitHub, Claude, Slack and the webhook endpoint are interfaces with a mock. Slack and the webhook have live clients (`PATCHBAY_LIVE=1`). The GitHub client (push a branch, open and merge the PR) and live agent sessions inside the service are not written.
+
+### What protects the machine and the data
+
+- **Agent code runs in a sandbox** (`ticketpilot/sandbox.py`). Tests the agent wrote are untrusted code. They get an empty environment, no network,
+  no new processes, no files outside the repo copy, and limits on CPU time, memory and output. An audit hook inside Python enforces
+  this everywhere; `sandbox-exec`, `bwrap` or a network namespace adds a second layer where the system has one. `PATCHBAY_SANDBOX=os`
+  refuses to run without the second layer. In-process rules alone can be beaten by a determined attacker, so use that setting in production.
+- **Files the policy denies are never copied into the workspace**, and symbolic links are dropped, so no tool or test can reach them.
+- **Green means pytest reported it.** A change that exits early, or skips the hidden test, does not pass.
+- **Two processes, one database.** Jobs are claimed with a lease; a crashed worker's job is taken over and safe to run twice. Audit entries,
+  merges and policy versions are written in one transaction, and a stale save gets 412.
+- **An issue edited after triage is triaged again** before a run starts.
+- **Outgoing webhooks go to public addresses only**, checked after the name is resolved, with no redirects.
+
+`tests/test_sandbox.py` and `tests/test_security.py` attack each of these.
 
 The demo week (`demo_run`, Mon 7 to Mon 14 Dec):
 
@@ -148,7 +163,7 @@ The demo week (`demo_run`, Mon 7 to Mon 14 Dec):
 
 ```bash
 cp .env.example .env              # set PATCHBAY_BOOTSTRAP_KEY=pb_... (20+ characters) and GITHUB_WEBHOOK_SECRET
-docker compose up --build         # the API on http://localhost:8012 and the worker, data in ./var
+docker compose up --build         # the API on http://localhost:8012 and the worker, data in a volume
 curl -H "Authorization: Bearer $PATCHBAY_BOOTSTRAP_KEY" localhost:8012/api/board
 ```
 
@@ -162,7 +177,8 @@ curl -H "Authorization: Bearer $PATCHBAY_BOOTSTRAP_KEY" localhost:8012/api/board
 | `PUT /api/settings/daily_budget` | engineering manager, admin |
 | `POST /api/errors/{job}/retry`, `/drop`, `PUT /api/settings/{key}`, `GET/POST/DELETE /api/keys`, `POST /api/worker/run` | admin |
 | `GET /api/export/{runs,prs,handoffs,triage,audit}.csv`, `/api/jobs`, `/api/errors`, `/api/audit?action=&offset=`, `/api/logs` | everyone |
-| `GET /api/health` | no key needed |
+| `GET /api/status` | everyone |
+| `GET /api/live`, `/api/health` | no key needed |
 
 Every call except the webhook and health needs `Authorization: Bearer pb_...`. `X-User` is accepted only with `PATCHBAY_TRUST_X_USER=1`, for local development behind your own SSO proxy.
 

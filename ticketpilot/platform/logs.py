@@ -4,16 +4,25 @@ for the admin view."""
 import collections
 import json
 import logging
+import re
 import time
 
 RECENT = collections.deque(maxlen=300)
+
+
+SECRET = re.compile(r"(pb_|gh[pousr]_|github_pat_|sk-ant-|xox[abprs]-)[A-Za-z0-9_\-]{6,}|(?<=hooks\.slack\.com/services/)[A-Za-z0-9/]+|(?<=Bearer )[^\s\"]+")
+
+
+def redact(text):
+    """Keys and tokens never reach the log, whatever put them in a message."""
+    return SECRET.sub(lambda m: (m.group(1) or "") + "[redacted]", text)
 
 
 class JsonFormatter(logging.Formatter):
     def format(self, record):
         d = {"ts": round(getattr(record, "created", time.time()), 3), "level": record.levelname.lower(), "logger": record.name, "msg": record.getMessage()}
         d.update(getattr(record, "ctx", {}) or {})
-        return json.dumps(d, ensure_ascii=False)
+        return redact(json.dumps(d, ensure_ascii=False, default=str))
 
 
 class _Ring(logging.Handler):

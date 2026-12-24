@@ -36,3 +36,12 @@ def test_gate_uses_policy():
 def test_paths_outside_workspace_are_denied():
     with Workspace(ROOT / "sample_repo") as ws:
         assert not gate(POLICY, ws.root, "Write", {"file_path": "/etc/hosts", "content": "x"}).allowed
+
+
+def test_search_tools_stay_inside_and_tests_have_no_shell():
+    with Workspace(ROOT / "sample_repo") as ws:
+        for pattern in ("/etc/*", "../../**", "~/x"):
+            assert not gate(POLICY, ws.root, "Glob", {"pattern": pattern}).allowed
+        assert gate(POLICY, ws.root, "Glob", {"pattern": "**/*.py"}).allowed
+        assert to_step(ws.root, "mcp__patchbay__run_tests", {}) == {"tool": "bash", "cmd": "pytest -q"}
+        assert gate(POLICY, ws.root, "mcp__patchbay__run_tests", {}).allowed

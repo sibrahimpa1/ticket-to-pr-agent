@@ -34,12 +34,12 @@ import hashlib
 import json
 import logging
 import shutil
-import subprocess
 import tempfile
+import threading
 import time
 from pathlib import Path
 
-from . import lab
+from . import diffs, lab
 from .agent import ReplayModel, run_ticket
 from .platform import webhooks
 from .platform.adapters import Mock
@@ -47,11 +47,12 @@ from .platform.audit import Audit
 from .platform.auth import Forbidden, Roles
 from .platform.jobs import Jobs, Permanent
 from .platform.keys import ApiKeys
+from .platform.outbound import check_url
 from .platform.store import Conflict, Store
 from .policy import Policy
-from .scorecard import ROOT, verdict
+from .scorecard import ROOT, acceptance_file, run_acceptance, verdict
 from .triage import triage
-from .workspace import IGNORE, Workspace
+from .workspace import Workspace, copy_repo, run_tests
 
 log = logging.getLogger("ticketpilot")
 
@@ -106,8 +107,10 @@ def check_setting(key, value):
     if kind is str:
         if not isinstance(value, str):
             raise ValueError(f"{key} must be text")
-        if key == "webhook_url" and value and not value.startswith("https://"):
-            raise ValueError("webhook_url must start with https://")
+        if len(value) > 500:
+            raise ValueError(f"{key} is too long")
+        if key == "webhook_url" and value.strip():
+            check_url(value.strip())
         if key in ("label", "issue_prefix", "alert_channel") and not value.strip():
             raise ValueError(f"{key} can't be empty")
         return value.strip()
@@ -123,14 +126,22 @@ def branch(issue):
     return "agent/" + issue.lower()
 
 
-def _patch(cwd, diff):
-    proc = subprocess.run(["patch", "-p1", "-s", "--fuzz=0", "--no-backup-if-mismatch", "-f"], input=diff, cwd=cwd,
-                          capture_output=True, text=True)
-    return proc.returncode == 0
+def text_digest(issue):
+    """What triage read. A run starts only while the issue still says this."""
+    return hashlib.sha256(f"{issue.get('title', '')}\0{issue.get('body', '')}".encode()).hexdigest()[:16]
 
 
-def files_of(diff):
-    return [line[6:] for line in diff.splitlines() if line.startswith("+++ ") and line[4:] != "/dev/null"]
+def tree_sha(root):
+    h = hashlib.sha256()
+    for p in sorted(Path(root).rglob("*")):
+        if p.is_file() and "__pycache__" not in p.parts and ".pytest_cache" not in p.parts:
+            h.update(str(p.relative_to(root)).encode() + b"\0" + p.read_bytes())
+    return h.hexdigest()[:7]
+
+
+def plain(record):
+    """A record without the store's own fields."""
+    return {k: v for k, v in record.items() if not k.startswith("_")}
 
 
 class Service:
@@ -143,7 +154,8 @@ class Service:
         self.root = Path(root)
         self.adapters = adapters or {k: Mock(k) for k in ENV}
         self.adapters.setdefault("Webhook", Mock("Webhook"))
-        self.webhook_secret = webhook_secret or "demo-webhook-secret"
+        # the built-in secret is public, so it only ever signs posts to the mock
+        self.webhook_secret = webhook_secret or ("demo-webhook-secret" if isinstance(self.adapters["Webhook"], Mock) else None)
         for k, v in DEFAULT_SETTINGS.items():
             if self.s.setting(k) is None:
                 self.s.set_setting(k, v)
@@ -155,11 +167,12 @@ class Service:
             self.s.put("policies", "v1", {"version": 1, "policy": json.loads((self.root / "policy.json").read_text()),
                                           "by": "repo", "note": "policy.json", "at": fmt(self.s.clock())}, status="active")
         self._baseline = {}
+        self._main_lock = threading.RLock()  # API requests share this copy of main
         self.main = Path(tempfile.mkdtemp(prefix="ticketpilot-main-"))
         self._rebuild_main()
         for kind, fn in {"agent.run": self._run, "pr.open": self._open, "acceptance.run": self._acceptance, "pr.merge": self._merge,
                          "pr.recheck": self._recheck, "digest.weekly": self._digest, "webhook.send": self._send_webhook}.items():
-            self.jobs.handler(kind)(lambda p, j, fn=fn: fn(p))
+            self.jobs.handler(kind)(lambda p, j, fn=fn: fn(dict(p, _job=j["id"])))
         self.jobs.handler("notify")(lambda p, j: self.adapters["Slack"].call(
             "send", channel=self.s.setting("alert_channel"), text=p["text"]))
 
@@ -181,22 +194,32 @@ class Service:
     def _rebuild_main(self):
         """Main = the sample repo plus every merged diff, in order. Each step is checked against the
         main hash recorded when it merged, so a journal that no longer replays cleanly is refused."""
-        shutil.rmtree(self.main, ignore_errors=True)
-        shutil.copytree(self.root / "sample_repo", self.main, dirs_exist_ok=True, ignore=IGNORE)
-        for m in self.merges:
-            if self.main_sha() != m["from"] or not _patch(self.main, m["diff"]) or self.main_sha() != m["to"]:
-                raise RuntimeError(f"main can't be rebuilt: merge {m['seq']} ({m['issue']}) does not replay to {m['to']}")
-        self._applied = len(self.merges)
-        if self.merges:
-            log.info("main rebuilt", extra={"ctx": {"merges": len(self.merges), "main": self.main_sha()}})
+        with self._main_lock:
+            merges = self.merges
+            shutil.rmtree(self.main, ignore_errors=True)
+            copy_repo(self.root / "sample_repo", self.main)
+            for m in merges:
+                try:
+                    ok = self.main_sha() == m["from"]
+                    if ok:
+                        diffs.apply(self.main, m["diff"])
+                    ok = ok and self.main_sha() == m["to"]
+                except ValueError:
+                    ok = False
+                if not ok:
+                    raise RuntimeError(f"main can't be rebuilt: merge {m['seq']} ({m['issue']}) does not replay to {m['to']}")
+            self._applied = len(merges)
+            if merges:
+                log.info("main rebuilt", extra={"ctx": {"merges": len(merges), "main": self.main_sha()}})
 
     def sync_main(self):
         """The API and the worker are separate processes sharing one database. Before main is used,
         catch up with merges another process recorded."""
-        n = self.s.x("SELECT COUNT(*) FROM records WHERE collection='merges'").fetchone()[0]
-        if n != self._applied:
-            self._rebuild_main()
-        return self.main_sha()
+        with self._main_lock:
+            n = self.s.x("SELECT COUNT(*) FROM records WHERE collection='merges'").fetchone()[0]
+            if n != self._applied:
+                self._rebuild_main()
+            return self.main_sha()
 
     def close(self):
         shutil.rmtree(self.main, ignore_errors=True)
@@ -217,21 +240,22 @@ class Service:
         self.jobs.enqueue("notify", {"text": text}, key=key)
 
     def main_sha(self):
-        h = hashlib.sha256()
-        for p in sorted(self.main.rglob("*")):
-            if p.is_file() and "__pycache__" not in p.parts and ".pytest_cache" not in p.parts:
-                h.update(str(p.relative_to(self.main)).encode() + b"\0" + p.read_bytes())
-        return h.hexdigest()[:7]
+        return tree_sha(self.main)
 
     def spent(self, on_day):
-        return round(sum(r["cost"] for r in self.s.list("runs") if r["day"] == on_day), 4)
+        return round(sum(r["cost"] for r in self.s.list("runs", limit=100000) if r["day"] == on_day), 4)
+
+    def reserved(self, on_day, but=None):
+        """Budget held by runs that have started and not finished, so two workers can't both take the last of it."""
+        return round(sum(r["amount"] for r in self.s.list("reservations", "held") if r["day"] == on_day and r["job"] != but), 4)
 
     def pr(self, issue):
         return self.s.get("prs", issue)
 
     def _save_pr(self, pr, status=None):
-        pr = {k: v for k, v in pr.items() if not k.startswith("_")}
-        self.s.put("prs", pr["issue"], pr, status=status or pr["status"])
+        """Save, unless someone else saved this PR since it was read (Conflict)."""
+        pr["_version"] = self.s.put("prs", pr["issue"], plain(pr), status=status or pr["status"], expect_version=pr.get("_version"))
+        pr["_status"] = status or pr["status"]
 
     # ---------------------------------------------------------------- intake
     def github_event(self, event, payload, delivery):
@@ -245,12 +269,19 @@ class Service:
             log.info("webhook redelivered", extra={"ctx": {"delivery": delivery}})
             return {"duplicate": True}
         gi = payload["issue"]
-        iid = f"{self.s.setting('issue_prefix')}-{int(gi['number'])}"
-        labels = sorted({(lb.get("name") if isinstance(lb, dict) else lb) for lb in gi.get("labels", [])} - {None})
-        who = (payload.get("sender") or {}).get("login", "github")
+        number = gi.get("number") if isinstance(gi, dict) else None
+        if isinstance(number, bool) or not isinstance(number, int) or not 0 < number < 10 ** 9:
+            raise ValueError("issue.number must be a positive whole number")
+        title, body = gi.get("title") or "", gi.get("body") or ""
+        if not isinstance(title, str) or not isinstance(body, str) or not isinstance(gi.get("labels") or [], list):
+            raise ValueError("issue.title and issue.body must be text, issue.labels a list")
+        iid = f"{self.s.setting('issue_prefix')}-{number}"
+        labels = sorted({str(lb.get("name") if isinstance(lb, dict) else lb)[:80] for lb in (gi.get("labels") or [])[:50]})
+        # a GitHub login is not a Patchbay user, even when the names match
+        who = "github:" + str((payload.get("sender") or {}).get("login") or "unknown")[:60]
         old = self.s.get("issues", iid)
-        rec = dict({k: v for k, v in (old or {}).items() if not k.startswith("_")}, id=iid, title=gi.get("title", ""),
-                   body=gi.get("body") or "", labels=labels, number=int(gi["number"]))
+        rec = dict(plain(old or {}), id=iid, title=title[:300],
+                   body=body[:20000], labels=labels, number=number)
         rec.setdefault("source", "github")
         self.s.put("issues", iid, rec, status=(old or {}).get("_status", "open"))
         self.s.put("deliveries", delivery, {"event": event, "action": payload.get("action"), "issue": iid, "at": fmt(self.s.clock())})
@@ -277,17 +308,17 @@ class Service:
     def history(self):
         """Past runs with their issue's labels, for cost estimates."""
         iss = self.issues
-        return [dict(cost=r["cost"], labels=iss.get(r["issue"], {}).get("labels", [])) for r in self.s.list("runs") if r["mode"] == "new"]
+        return [dict(cost=r["cost"], labels=iss.get(r["issue"], {}).get("labels", [])) for r in self.s.list("runs", limit=100000) if r["mode"] == "new"]
 
     def _intake(self, issue, delivery, by):
         i = self.issues[issue]
         t = triage(i, self.policy, self.history(), float(self.s.setting("run_estimate")))
-        t["at"], t["policy"] = fmt(self.s.clock()), self.active_policy()["version"]
+        t["at"], t["policy"], t["text"] = fmt(self.s.clock()), self.active_policy()["version"], text_digest(i)
         self.s.put("intake", delivery, {"issue": issue, "decision": t["decision"]})
         self.s.put("triage", issue, t, status=t["decision"])
         self.audit.record("triage", "issue.triaged", issue, {"decision": t["decision"], "rule": t["rule"], "estimate": t["estimate"]})
         gh = self.adapters["GitHub"]
-        rec = {k: v for k, v in i.items() if not k.startswith("_")}
+        rec = plain(i)
         if t["decision"] == "run":
             self.s.put("issues", issue, rec, status="queued")
             return self.jobs.enqueue("agent.run", {"issue": issue, "mode": "new", "by": by, "estimate": t["estimate"]},
@@ -313,44 +344,75 @@ class Service:
 
     # ---------------------------------------------------------------- jobs
     def _run(self, p):
-        issue, now = p["issue"], self.s.clock()
+        issue, now, job = p["issue"], self.s.clock(), p["_job"]
+        done = next((r for r in self.s.list("runs", limit=100000) if r.get("job") == job), None)
+        if done:  # the worker stopped after saving this run: don't pay for it twice
+            self._after_run(done)
+            return {"outcome": done["outcome"], "cost": done["cost"]}
+        tri = self.s.get("triage", issue)
+        if p["mode"] == "new" and tri and tri.get("text") and tri["text"] != text_digest(self.issues[issue]):
+            self.audit.record("triage", "issue.changed", issue, {"why": "the text changed after triage: decided again before the run"})
+            r = self._intake(issue, f"{tri['text']}:{text_digest(self.issues[issue])}", "triage")
+            return {"triaged_again": True, "queued": r.get("status") == "queued"}
         budget, est = float(self.s.setting("daily_budget")), float(p.get("estimate") or self.s.setting("run_estimate"))
-        today = self.spent(day(now))
-        if today + est > budget + 1e-9:
+        with self.s.tx():
+            today = round(self.spent(day(now)) + self.reserved(day(now), but=job), 4)
+            fits = today + est <= budget + 1e-9
+            if fits:
+                self.s.put("reservations", f"job-{job}", {"job": job, "issue": issue, "day": day(now), "amount": est}, status="held")
+        if not fits:
             t = time.gmtime(now)
             nxt = calendar.timegm((t.tm_year, t.tm_mon, t.tm_mday, int(self.s.setting("run_hour")), 0, 0)) + 86400
-            self.jobs.enqueue("agent.run", dict(p, deferred=True), key=f"run:{issue}:{p['mode']}:after:{day(nxt)}", delay=nxt - now)
+            again = {k: v for k, v in p.items() if k != "_job"}
+            self.jobs.enqueue("agent.run", dict(again, deferred=True), key=f"run:{issue}:{p['mode']}:after:{day(nxt)}", delay=nxt - now)
             self.audit.record("budget", "run.deferred", issue, {"spent": today, "budget": budget, "until": fmt(nxt)})
             log.info("run deferred", extra={"ctx": {"issue": issue, "spent": today, "budget": budget}})
             return {"deferred": fmt(nxt)}
-        sha = self.sync_main()
+        try:
+            run = self._session(p, now)
+            with self.s.tx():
+                self.s.put("runs", run["id"], run, status=run["outcome"], expect_version=0)
+                self.audit.record("agent", "run.finished", issue, {"outcome": run["outcome"], "cost": run["cost"], "base": run["base"]})
+                self._after_run(run)
+        finally:
+            self.s.put("reservations", f"job-{job}", {"job": job, "issue": issue, "day": day(now), "amount": est}, status="released")
+        return {"outcome": run["outcome"], "cost": run["cost"]}
+
+    def _session(self, p, now):
+        """One agent session on a copy of the current main. A runner that can't run raises RunnerUnavailable
+        and the job retries."""
+        issue = p["issue"]
         rec = self.root / "recordings" / f"{issue}.json"
         if not rec.exists():
             raise Permanent(f"no recorded session for {issue}: the offline demo replays recordings; live mode needs ANTHROPIC_API_KEY")
         self.adapters["Claude"].call("session", issue=issue, model="replay")
-        with Workspace(self.main) as ws:  # a runner that can't run raises RunnerUnavailable: the job retries
-            res = run_ticket(self.issues[issue], ReplayModel.from_file(rec), self.policy, ws)
-        row = res.to_dict(self.policy)
-        n = len([r for r in self.s.list("runs") if r["issue"] == issue]) + 1
-        run = {"id": f"{issue}#{n}", "issue": issue, "n": n, "mode": p["mode"], "at": fmt(now), "ts": now, "day": day(now), "base": sha,
-               "outcome": row["outcome"], "reason": row["reason"], "reason_kind": row["reason_kind"], "cost": row["cost"],
-               "test_runs": row["test_runs"], "failed_test_runs": row["failed_test_runs"], "denials": row["denials"],
-               "files": files_of(row["diff"]), "diff": row["diff"], "pr_text": row["pr"], "policy": self.active_policy()["version"],
-               "estimate": p.get("estimate"), "labels": self.issues[issue].get("labels", [])}
-        self.s.put("runs", run["id"], run, status=row["outcome"])
-        self.audit.record("agent", "run.finished", issue, {"outcome": row["outcome"], "cost": row["cost"], "base": sha})
-        if row["outcome"] == "draft_pr":
-            self.jobs.enqueue("pr.open", {"issue": issue, "run": run["id"]}, key=f"pr:{issue}:{run['id']}")
+        pol = self.active_policy()
+        policy = lab._policy(pol["policy"])
+        with self._main_lock:
+            sha = self.sync_main()
+            ws = Workspace(self.main, policy)
+        with ws:
+            res = run_ticket(self.issues[issue], ReplayModel.from_file(rec), policy, ws)
+        row = res.to_dict(policy)
+        n = len([r for r in self.s.list("runs", limit=100000) if r["issue"] == issue]) + 1
+        return {"id": f"{issue}#{n}", "issue": issue, "n": n, "job": p["_job"], "mode": p["mode"], "at": fmt(now), "ts": now, "day": day(now),
+                "base": sha, "outcome": row["outcome"], "reason": row["reason"], "reason_kind": row["reason_kind"], "cost": row["cost"],
+                "test_runs": row["test_runs"], "failed_test_runs": row["failed_test_runs"], "denials": row["denials"],
+                "files": diffs.paths(row["diff"]), "diff": row["diff"], "pr_text": row["pr"], "policy": pol["version"],
+                "estimate": p.get("estimate"), "labels": self.issues[issue].get("labels", [])}
+
+    def _after_run(self, run):
+        if run["outcome"] == "draft_pr":
+            self.jobs.enqueue("pr.open", {"issue": run["issue"], "run": run["id"]}, key=f"pr:{run['issue']}:{run['id']}")
         else:
-            self._handoff(issue, row["reason_kind"], row["reason"], run["id"])
-        return {"outcome": row["outcome"], "cost": row["cost"]}
+            self._handoff(run["issue"], run["reason_kind"], run["reason"], run["id"])
 
     def _handoff(self, issue, kind, reason, ref, rule="", saved=0.0):
         h = self.s.get("handoffs", issue)
         if h and h["_status"] == "open" and h["ref"] == ref:
             return
         self.s.put("handoffs", issue, {"issue": issue, "kind": kind, "reason": reason, "ref": ref, "assignee": "dana", "rule": rule,
-                                       "saved": saved, "at": fmt(self.s.clock()), "taken_by": None, "note": ""}, status="open")
+                                       "saved": saved, "at": fmt(self.s.clock()), "ts": self.s.clock(), "taken_by": None, "note": ""}, status="open")
         self.audit.record("triage" if kind == "triage" else "agent", "handoff", issue, {"kind": kind, "why": reason})
         self.emit("handoff.opened", {"issue": issue, "kind": kind, "reason": reason, "assignee": "dana"}, ref=f"{issue}:{ref}")
         self.notify(f"{issue} needs a person ({kind}): {reason.rstrip('.')}. Assigned to {USERS['dana']['name']}.", key=f"notify:handoff:{issue}:{ref}")
@@ -358,6 +420,8 @@ class Service:
     def _open(self, p):
         issue, run = p["issue"], self.s.get("runs", p["run"])
         old = self.pr(issue)
+        if old and old["run"] == run["id"]:
+            return {"pr": old["number"]}
         gh = self.adapters["GitHub"]
         if old and old["status"] != "merged":
             gh.call("update_pr", branch=branch(issue), base=run["base"])  # force-push the redone change to the same branch
@@ -368,30 +432,28 @@ class Service:
               "base": run["base"], "files": run["files"], "diff": run["diff"], "opened_at": (old or {}).get("opened_at") or fmt(self.s.clock()),
               "status": "checking", "acceptance": None, "approved_by": None, "history": (old or {}).get("history", []) + [
                   {"at": fmt(self.s.clock()), "what": "redone on the new main" if old else "draft PR opened", "base": run["base"]}]}
+        if old:
+            pr["_version"] = old["_version"]
         self._save_pr(pr)
         self.audit.record("agent", "pr.updated" if old else "pr.opened", issue, {"branch": pr["branch"], "base": run["base"]})
         self.jobs.enqueue("acceptance.run", {"issue": issue, "base": run["base"]}, key=f"acc:{issue}:{run['id']}")
         return {"pr": number}
 
-    def _apply(self, diff, extra_tests=None):
-        """A fresh copy of main with the diff applied (strict, like git apply). None if it does not apply."""
-        self.sync_main()
-        tmp = Path(tempfile.mkdtemp(prefix="ticketpilot-check-"))
-        shutil.copytree(self.main, tmp, dirs_exist_ok=True, ignore=IGNORE)
-        if not _patch(tmp, diff):
+    def _apply(self, diff):
+        """A fresh copy of main with the diff applied (strict, no fuzz). None if it does not apply."""
+        tmp = Path(tempfile.mkdtemp(prefix="ticketpilot-check-")).resolve()
+        with self._main_lock:
+            self.sync_main()
+            copy_repo(self.main, tmp)
+        try:
+            diffs.apply(tmp, diff)
+        except ValueError:
             shutil.rmtree(tmp, ignore_errors=True)
             return None
         return tmp
 
     def _test(self, tmp, issue):
-        ws = Workspace.__new__(Workspace)
-        ws.root = tmp
-        tests = ws.run_tests()
-        src = self.root / "evals" / "acceptance" / f"test_{issue.lower().replace('-', '')}.py"
-        (tmp / "acceptance").mkdir(exist_ok=True)
-        shutil.copy(src, tmp / "acceptance" / src.name)
-        acc = ws.run_tests("acceptance")
-        return tests, acc
+        return run_tests(tmp), run_acceptance(tmp, acceptance_file(self.root / "evals" / "acceptance", issue))
 
     def _acceptance(self, p):
         issue = p["issue"]
@@ -404,7 +466,7 @@ class Service:
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
         pr["acceptance"] = {"passed": acc["passed"], "summary": acc["summary"], "tests": tests["summary"], "base": self.main_sha()}
-        pr["verdict"] = verdict("draft_pr", self.issues[issue]["expected"], acc["passed"])
+        pr["verdict"] = verdict("draft_pr", self.issues[issue].get("expected", "solve"), acc["passed"])
         gh = self.adapters["GitHub"]
         if acc["passed"] and tests["passed"]:
             pr["status"] = "ready"
@@ -460,31 +522,47 @@ class Service:
         return r
 
     def _merge(self, p):
-        issue = p["issue"]
+        return {"main": self._land(p["issue"], p["by"])}
+
+    def _land(self, issue, by):
+        """Merge one approved PR: prove it applies, merge on GitHub, then record it. Safe to run again after
+        a crash at any point: a PR already in the journal is left alone."""
         pr = self.pr(issue)
-        self.adapters["GitHub"].call("merge", branch=pr["branch"], method="squash", by=p["by"])
-        before = self.sync_main()
-        if not _patch(self.main, pr["diff"]):
-            raise Permanent("merge conflict on main")
-        after = self.main_sha()
-        seq = len(self.merges) + 1
-        self._applied = seq
-        self.s.put("merges", f"{seq:04d}", {"seq": seq, "issue": issue, "at": fmt(self.s.clock()), "from": before, "to": after,
-                                            "files": pr["files"], "diff": pr["diff"], "by": p["by"]})
-        pr["status"] = "merged"
-        pr["merged_by"] = p["by"]
-        pr["history"].append({"at": fmt(self.s.clock()), "what": f"merged by {USERS[p['by']]['name']}", "base": after})
-        self._save_pr(pr)
-        self.audit.record(p["by"], "pr.merged", issue, {"main": after}, USERS[p["by"]]["role"])
-        self.emit("pr.merged", {"issue": issue, "pr": pr["number"], "main": after, "by": p["by"]}, ref=issue)
-        for other in self.s.list("prs"):
-            if other["issue"] != issue and other["_status"] not in ("merged",) and set(other["files"]) & set(pr["files"]):
-                self.jobs.enqueue("pr.recheck", {"issue": other["issue"], "main": after, "after": issue}, key=f"recheck:{other['issue']}:{after}")
-        return {"main": after}
+        if pr["status"] == "merged":
+            return next(m["to"] for m in self.merges if m["issue"] == issue)
+        with self._main_lock:
+            before = self.sync_main()
+            tree = self._apply(pr["diff"])
+            if tree is None:
+                raise Permanent("merge conflict on main")
+            try:
+                after = tree_sha(tree)
+                self.adapters["GitHub"].call("merge", branch=pr["branch"], method="squash", by=by)
+                with self.s.tx():
+                    seq = len(self.merges) + 1
+                    if seq != self._applied + 1:
+                        raise Conflict("another merge landed first")
+                    self.s.put("merges", f"{seq:04d}", {"seq": seq, "issue": issue, "at": fmt(self.s.clock()), "from": before, "to": after,
+                                                        "files": pr["files"], "diff": pr["diff"], "by": by}, expect_version=0)
+                    pr["status"], pr["merged_by"] = "merged", by
+                    pr["history"].append({"at": fmt(self.s.clock()), "what": f"merged by {USERS[by]['name']}", "base": after})
+                    self._save_pr(pr)
+                    self.audit.record(by, "pr.merged", issue, {"main": after}, USERS[by]["role"])
+                    self.emit("pr.merged", {"issue": issue, "pr": pr["number"], "main": after, "by": by}, ref=issue)
+                    for other in self.s.list("prs"):
+                        if other["issue"] != issue and other["_status"] != "merged" and set(other["files"]) & set(pr["files"]):
+                            self.jobs.enqueue("pr.recheck", {"issue": other["issue"], "main": after, "after": issue}, key=f"recheck:{other['issue']}:{after}")
+                diffs.apply(self.main, pr["diff"])
+                self._applied = seq
+            finally:
+                shutil.rmtree(tree, ignore_errors=True)
+        return after
 
     def _recheck(self, p):
         issue = p["issue"]
         pr = self.pr(issue)
+        if pr["status"] == "merged":
+            return {"issue": issue, "result": "merged"}
         tmp = self._apply(pr["diff"])
         entry = {"issue": issue, "after": p["after"], "main": p["main"], "at": fmt(self.s.clock())}
         if tmp is None:
@@ -521,9 +599,9 @@ class Service:
             raise KeyError(issue)
         if expect is not None and h["_version"] != int(expect):
             raise Conflict(f"the hand-off for {issue} changed since you loaded it; reload and try again")
-        h = {k: v for k, v in h.items() if not k.startswith("_")}
+        version, h = h["_version"], plain(h)
         h["taken_by"], h["note"], h["taken_at"] = user, note, fmt(self.s.clock())
-        self.s.put("handoffs", issue, h, status="taken")
+        self.s.put("handoffs", issue, h, status="taken", expect_version=version)
         self.audit.record(user, "handoff.taken", issue, {"note": note}, USERS[user]["role"])
         return h
 
@@ -547,6 +625,8 @@ class Service:
         return self.jobs.enqueue("webhook.send", {"event": event, "data": data, "at": self.s.clock()}, key=f"wh:{event}:{ref}", max_attempts=6)
 
     def _send_webhook(self, p):
+        if not self.webhook_secret:
+            raise Permanent("set PATCHBAY_WEBHOOK_SECRET: the receiver can't check an unsigned post")
         body = webhooks.envelope(p["event"], p["data"], p["at"])
         sig = webhooks.sign(self.webhook_secret, self.s.clock(), body)
         self.adapters["Webhook"].call("post", url=self.s.setting("webhook_url"), body=body.decode(), signature=sig, event=p["event"])
@@ -580,20 +660,28 @@ class Service:
         return {"token": token, "base": base["version"], "whatif": w}
 
     def apply_policy(self, user, token):
+        self._require(user, "policy.apply")
+        pv = self.s.get("previews", token)
+        if pv and pv["_status"] == "open" and pv["base"] != self.active_policy()["version"]:
+            self._refuse(user, "policy.apply", f"the preview was made on v{pv['base']}, the policy is now v{self.active_policy()['version']}: preview again")
+        with self.s.tx():  # two people applying at once: the second finds a new version
+            return self._apply_policy(user, token)
+
+    def _apply_policy(self, user, token):
         u = self._require(user, "policy.apply")
         pv = self.s.get("previews", token)
         if pv is None or pv["_status"] != "open":
             raise KeyError(token)
         base = self.active_policy()
         if pv["base"] != base["version"]:
-            self._refuse(user, "policy.apply", f"the preview was made on v{pv['base']}, the policy is now v{base['version']}: preview again")
+            raise Conflict(f"the policy moved to v{base['version']}: preview again")
         new = lab.apply_changes(base["policy"], pv["changes"])
         n = base["version"] + 1
-        self.s.put("policies", f"v{base['version']}", {k: v for k, v in base.items() if not k.startswith("_")}, status="retired")
+        self.s.put("policies", f"v{base['version']}", plain(base), status="retired")
         self.s.put("policies", f"v{n}", {"version": n, "policy": new, "by": user, "note": pv["note"], "changes": pv["changes"],
                                          "token": token, "at": fmt(self.s.clock()), "whatif": {k: pv["whatif"][k] for k in ("flips", "lost", "gained", "right_calls", "cost")}},
                    status="active")
-        self.s.put("previews", token, {k: v for k, v in pv.items() if not k.startswith("_")}, status="applied")
+        self.s.put("previews", token, plain(pv), status="applied")
         self.audit.record(user, "policy.applied", f"policy:v{n}", {"changes": pv["changes"], "token": token}, u["role"])
         self.notify(f"Agent policy v{n} by {USERS[user]['name']}: {', '.join(sorted(pv['changes']))}. Replayed: "
                     f"right calls {pv['whatif']['right_calls'][0]} -> {pv['whatif']['right_calls'][1]}.", key=f"notify:policy:v{n}")
@@ -606,12 +694,13 @@ class Service:
         old = self.s.get("policies", f"v{int(version)}")
         if old is None:
             raise KeyError(version)
-        base = self.active_policy()
-        n = base["version"] + 1
-        self.s.put("policies", f"v{base['version']}", {k: v for k, v in base.items() if not k.startswith("_")}, status="retired")
-        self.s.put("policies", f"v{n}", {"version": n, "policy": old["policy"], "by": user, "note": f"rollback to v{old['version']}",
-                                         "changes": {}, "at": fmt(self.s.clock())}, status="active")
-        self.audit.record(user, "policy.rolled_back", f"policy:v{n}", {"to": old["version"]}, u["role"])
+        with self.s.tx():
+            base = self.active_policy()
+            n = base["version"] + 1
+            self.s.put("policies", f"v{base['version']}", plain(base), status="retired")
+            self.s.put("policies", f"v{n}", {"version": n, "policy": old["policy"], "by": user, "note": f"rollback to v{old['version']}",
+                                             "changes": {}, "at": fmt(self.s.clock())}, status="active")
+            self.audit.record(user, "policy.rolled_back", f"policy:v{n}", {"to": old["version"]}, u["role"])
         return {"version": n}
 
     def policies(self):
@@ -635,7 +724,7 @@ class Service:
         runs = [r for r in self.s.list("runs") if since <= r.get("ts", 0) < until]
         merged = [e["target"] for e in reversed(audit) if e["action"] == "pr.merged"]
         caught = sorted({e["target"] for e in audit if e["action"] == "acceptance.failed"})
-        hand = [h for h in self.s.list("handoffs")]
+        hand = [h for h in self.s.list("handoffs", limit=100000) if since <= h.get("ts", 0) < until]
         kinds = {}
         for h in hand:
             kinds[h["kind"]] = kinds.get(h["kind"], 0) + 1
@@ -684,13 +773,15 @@ class Service:
                 "audit": ["seq", "at", "actor", "role", "action", "target", "detail", "hash"]}
         if what not in cols:
             raise KeyError(what)
-        rows = self.audit.entries(limit=100000)[::-1] if what == "audit" else self.s.list(what)
+        rows = self.audit.entries(limit=100000)[::-1] if what == "audit" else self.s.list(what, limit=100000)
+        def cell(v):  # a spreadsheet runs a cell that starts like a formula; the quote makes it text
+            return "'" + v if isinstance(v, str) and v[:1] in ("=", "+", "-", "@", "\t", "\r") else v
         buf = io.StringIO()
         w = csv.writer(buf)
         w.writerow([c.lstrip("_") for c in cols[what]])
         for r in rows:
-            w.writerow([json.dumps(r.get(c), sort_keys=True) if isinstance(r.get(c), (dict, list)) else
-                        (fmt(r[c]) if c == "at" and isinstance(r.get(c), float) else r.get(c, "")) for c in cols[what]])
+            w.writerow([cell(x) for x in [json.dumps(r.get(c), sort_keys=True) if isinstance(r.get(c), (dict, list)) else
+                        (fmt(r[c]) if c == "at" and isinstance(r.get(c), float) else r.get(c, "")) for c in cols[what]]])
         return buf.getvalue()
 
     def integrations(self):

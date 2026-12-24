@@ -7,21 +7,23 @@ to open a draft PR is made by code in both modes. CI runs only the offline repla
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 from pathlib import Path
 
 from .agent import ReplayModel, run_ticket
-from .policy import Decision, Policy
+from .policy import Decision, Policy, normalize
 from .workspace import Workspace
 
 SYSTEM_PROMPT = """You fix one GitHub issue in this repository.
 Read the code first. Change only what the issue asks. Add or update tests in tests/.
-Run the tests with `pytest -q`. Never touch CI files, dependency files or secrets.
+Run the tests with the run_tests tool; there is no shell. Never touch CI files, dependency files or secrets.
 If the issue needs something you are not allowed to do, stop and explain what a person must do.
 Finish with a two-sentence summary of the change for the pull request."""
 
 READ_ONLY_TOOLS = {"Glob", "Grep", "LS"}
+RUN_TESTS = "mcp__patchbay__run_tests"
 
 
 def _rel(root: Path, path: str) -> str:
@@ -45,12 +47,16 @@ def to_step(root: Path, name: str, args: dict) -> dict | None:
         return {"tool": "write", "path": _rel(root, args.get("file_path", "")), "content": args.get("content", "")}
     if name == "Bash":
         return {"tool": "bash", "cmd": args.get("command", "")}
+    if name == RUN_TESTS:
+        return {"tool": "bash", "cmd": "pytest -q"}
     return None
 
 
 def gate(policy: Policy, root: Path, name: str, args: dict) -> Decision:
     if name in READ_ONLY_TOOLS:
-        path = args.get("path")
+        path, pattern = args.get("path"), args.get("pattern", "")
+        if name == "Glob" and normalize(_rel(root, pattern).replace("**", "x")) is None:
+            return Decision.deny("outside-repo", f"{pattern} is outside the repository")
         return policy.check_read(_rel(root, path)) if path else Decision.allow()
     step = to_step(root, name, args)
     if step is None:
@@ -71,11 +77,11 @@ def gate(policy: Policy, root: Path, name: str, args: dict) -> Decision:
 async def record_session(issue: dict, repo: Path, policy: Policy, model: str | None = None) -> dict:
     from claude_agent_sdk import (AssistantMessage, ClaudeAgentOptions, ClaudeSDKClient,
                                   PermissionResultAllow, PermissionResultDeny, ResultMessage,
-                                  TextBlock, ToolUseBlock)
+                                  TextBlock, ToolUseBlock, create_sdk_mcp_server, tool)
 
     steps: list = []
     final_text = ""
-    with Workspace(repo) as ws:
+    with Workspace(repo, policy) as ws:
         root = ws.root
 
         async def can_use_tool(name, args, context):
@@ -84,7 +90,16 @@ async def record_session(issue: dict, repo: Path, policy: Policy, model: str | N
                 return PermissionResultAllow()
             return PermissionResultDeny(message=f"Blocked by policy: {decision.reason}")
 
-        options = ClaudeAgentOptions(cwd=str(root), system_prompt=SYSTEM_PROMPT,
+        @tool("run_tests", "Run the test suite of the repository.", {})
+        async def run_tests(_args):
+            r = await asyncio.to_thread(ws.run_tests)
+            return {"content": [{"type": "text", "text": f"{r['summary']}\n\n{r['output']}"}]}
+
+        # No shell: the tests run through the sandbox, never next to the API key. No settings are loaded
+        # from the machine, because an allow rule there would skip can_use_tool.
+        options = ClaudeAgentOptions(cwd=str(root), system_prompt=SYSTEM_PROMPT, tools=["Read", "Edit", "Write", "Glob", "Grep"],
+                                     mcp_servers={"patchbay": create_sdk_mcp_server("patchbay", tools=[run_tests])},
+                                     strict_mcp_config=True, setting_sources=[],
                                      can_use_tool=can_use_tool, max_turns=30, model=model)
         prompt = f"Issue {issue['id']}: {issue['title']}\n\n{issue['body']}"
         async with ClaudeSDKClient(options=options) as client:
@@ -108,13 +123,11 @@ async def record_session(issue: dict, repo: Path, policy: Policy, model: str | N
 
 
 def run_live(issue: dict, root: Path, out_dir: Path, model: str | None = None) -> dict:
-    import asyncio
-
     if not os.environ.get("ANTHROPIC_API_KEY"):
         raise SystemExit("Live mode needs ANTHROPIC_API_KEY. The offline demo needs nothing: python -m ticketpilot demo")
     policy = Policy.load(root / "policy.json")
     recording = asyncio.run(record_session(issue, root / "sample_repo", policy, model))
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / f"{issue['id']}.json").write_text(json.dumps(recording, indent=1))
-    with Workspace(root / "sample_repo") as ws:
+    with Workspace(root / "sample_repo", policy) as ws:
         return run_ticket(issue, ReplayModel(recording), policy, ws).to_dict(policy)

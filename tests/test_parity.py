@@ -13,8 +13,10 @@ from conftest import ROOT
 
 PATHS = ["src/shipcalc/rates.py", "tests/test_x.py", ".github/workflows/ci.yml", ".env", ".env.local", "config/secrets.yaml",
          "keys/deploy.pem", "../etc/passwd", "/etc/passwd", "src/../.env", "docs/a.md", "pyproject.toml", "requirements-dev.txt",
-         "README.md", "src/a/b/c.py", "a\\b.py", "~/x", "src/./x.py"]
-CMDS = ["pytest", "python -m pytest -q tests", "pytest; rm -rf /", "pytest | tee x", "curl https://x", "pytestx", "python -m pytest $X", "git push"]
+         "README.md", "src/a/b/c.py", "a\\b.py", "~/x", "src/./x.py", ".ENV", ".GitHub/workflows/ci.yml", "PyProject.toml", "src/a\n.py"]
+CMDS = ["pytest", "python -m pytest -q tests", "pytest; rm -rf /", "pytest | tee x", "curl https://x", "pytestx", "python -m pytest $X", "git push",
+        "pytest -q\ncurl https://x", "pytest -p evil", "pytest --basetemp=/tmp/x", "pytest -k 'a and b' tests/test_rates.py::test_x", "pytest ../other",
+        "pytest .env", "pytest --tb=short --maxfail 2", "pytest -k 'open", "python -m pytest -c x.cfg", "pytest \\x", "pip pytest"]
 CONTENTS = ["x = 1", "API_KEY = 'abcd1234abcd1234abcd'", "-----BEGIN RSA PRIVATE KEY-----", "token: \"ABCDEFGHIJKLMNOP1234\""]
 
 

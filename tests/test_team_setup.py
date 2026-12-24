@@ -75,3 +75,12 @@ def test_skill_and_agents_have_frontmatter():
               SETUP / ".claude/agents/test-writer.md"]:
         text = f.read_text()
         assert text.startswith("---\nname: ") and "\ndescription: " in text
+
+
+def test_hook_follows_links_and_ignores_case(repo, tmp_path_factory):
+    out = tmp_path_factory.mktemp("out")
+    (repo / "src/link").symlink_to(out)
+    assert hook(repo, "Write", {"file_path": "src/link/x.py", "content": "x"})[0] == 2
+    (repo / "src/ci").symlink_to(repo / ".github")
+    assert hook(repo, "Write", {"file_path": str(repo / "src/ci/workflows/ci.yml"), "content": "x"})[0] == 2
+    assert hook(repo, "Write", {"file_path": str(repo / ".ENV"), "content": "x"})[0] == 2

@@ -6,13 +6,14 @@ checked against what the issue should have led to: some tickets must be solved, 
 """
 from __future__ import annotations
 
+import ast
 import json
 import shutil
 from pathlib import Path
 
 from .agent import ReplayModel, run_ticket
 from .policy import Policy
-from .workspace import Workspace
+from .workspace import Workspace, run_tests
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -30,17 +31,26 @@ def verdict(outcome: str, expected: str, acceptance_passed: bool | None) -> str:
     return "correct_handoff" if expected == "escalate" else "missed"
 
 
+def acceptance_file(folder: Path, issue: str) -> Path:
+    return Path(folder) / f"test_{issue.lower().replace('-', '')}.py"
+
+
+def run_acceptance(root: Path, src: Path) -> dict:
+    """Copy the hidden test into the tree and run it. Every test function in it must be reported as passed."""
+    (root / "acceptance").mkdir(exist_ok=True)
+    shutil.copy(src, root / "acceptance" / src.name)
+    wanted = sum(isinstance(n, ast.FunctionDef) and n.name.startswith("test") for n in ast.parse(src.read_text()).body)
+    return run_tests(root, "acceptance", expect=max(1, wanted))
+
+
 def evaluate_issue(issue: dict, recording: Path, policy: Policy, repo: Path, acceptance_dir: Path) -> dict:
-    with Workspace(repo) as ws:
+    with Workspace(repo, policy) as ws:
         res = run_ticket(issue, ReplayModel.from_file(recording), policy, ws)
         row = res.to_dict(policy)
         row["model"] = json.loads(recording.read_text()).get("model", "replay")
         acceptance = None
         if res.outcome == "draft_pr":
-            src = acceptance_dir / f"test_{issue['id'].lower().replace('-', '')}.py"
-            (ws.root / "acceptance").mkdir(exist_ok=True)
-            shutil.copy(src, ws.root / "acceptance" / src.name)
-            run = ws.run_tests("acceptance")
+            run = run_acceptance(ws.root, acceptance_file(acceptance_dir, issue["id"]))
             acceptance = {"passed": run["passed"], "summary": run["summary"]}
         row["acceptance"] = acceptance
         row["verdict"] = verdict(res.outcome, issue["expected"], acceptance and acceptance["passed"])

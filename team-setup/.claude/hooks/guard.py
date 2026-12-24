@@ -22,8 +22,8 @@ def matches(path, pattern):
 
 
 def relative(path, root):
-    if os.path.isabs(path):
-        path = os.path.relpath(os.path.realpath(path), os.path.realpath(root))
+    """Repo-relative path of the file that would really be written, with symbolic links resolved."""
+    path = os.path.relpath(os.path.realpath(os.path.join(root, path)), os.path.realpath(root))
     norm = posixpath.normpath(path.replace("\\", "/"))
     return None if norm == ".." or norm.startswith("../") else norm
 
@@ -48,10 +48,10 @@ def check(event, root, policy):
     if rel is None:
         return "that path is outside the repository"
     for p in policy.get("denied_paths", []):
-        if matches(rel, p):
+        if matches(rel.lower(), p.lower()):  # .ENV opens .env on macOS and Windows
             return f"{rel} matches the denied path {p}"
     for p in policy.get("protected_paths", []):
-        if matches(rel, p):
+        if matches(rel.lower(), p.lower()):
             return f"{rel} is protected ({p}): describe the change and let a person make it"
     if not any(matches(rel, p) for p in policy.get("allowed_write_paths", [])):
         return f"{rel} is not in the writable paths"

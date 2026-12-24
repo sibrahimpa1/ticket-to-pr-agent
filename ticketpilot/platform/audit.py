@@ -16,7 +16,7 @@ class Audit:
         self.s = store
 
     def record(self, actor, action, target=None, detail=None, role=None):
-        with self.s.lock:
+        with self.s.tx():  # read the last hash and append in one step, or two processes fork the chain
             last = self.s.x("SELECT hash FROM audit ORDER BY seq DESC LIMIT 1").fetchone()
             prev = last[0] if last else GENESIS
             at = float(self.s.clock())  # REAL in the table; an int clock would hash differently on verify

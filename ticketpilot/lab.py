@@ -65,7 +65,7 @@ def floor(policy: dict) -> None:
         if p.check_read(path).allowed:
             raise Refused(f"{path} must stay unreadable for the agent")
     for cmd in NEVER_RUN:
-        if p.check_command(cmd).allowed:
+        if any(re.search(pattern, cmd) for pattern in p.allowed_commands):
             raise Refused(f"`{cmd}` would become an allowed command; only pytest may run")
     if any(matches(x, w) for w in p.allowed_write_paths for x in ("README.md", "setup.cfg", "Makefile", "x/y/z.txt")) \
             and any(w in ("*", "**", "**/*") for w in p.allowed_write_paths):

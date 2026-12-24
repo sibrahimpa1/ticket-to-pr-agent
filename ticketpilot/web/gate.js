@@ -2,8 +2,10 @@
 // pre-flight triage (triage.py). The live demo runs the same rules the service runs;
 // tests/test_parity.py checks this file against Python on the eval cases.
 var Gate = (function () {
+  var CONTROL = /[\x00-\x1f\x7f]/;
+  var PYTEST_FLAGS = ["-q", "-qq", "-v", "-vv", "-x", "-s", "-l", "--lf", "--ff", "--exitfirst"], PYTEST_VALUES = ["-k", "-m", "--maxfail", "--tb", "--durations"];
   function normalize(path) {
-    if (!path || path[0] === "/" || path[0] === "~") return null;
+    if (!path || path[0] === "/" || path[0] === "~" || CONTROL.test(path)) return null;
     var parts = [], segs = path.replace(/\\/g, "/").split("/");
     for (var i = 0; i < segs.length; i++) {
       var s = segs[i];
@@ -49,7 +51,7 @@ var Gate = (function () {
   function rx(p) { return p.indexOf("(?i)") === 0 ? new RegExp(p.slice(4), "i") : new RegExp(p); }
   var allow = function () { return { allowed: true, rule: "", reason: "" }; };
   var deny = function (rule, reason) { return { allowed: false, rule: rule, reason: reason }; };
-  function denied(p, path) { for (var i = 0; i < p.denied_paths.length; i++) if (matches(path, p.denied_paths[i])) return p.denied_paths[i]; return null; }
+  function denied(p, path) { for (var i = 0; i < p.denied_paths.length; i++) if (matches(path.toLowerCase(), p.denied_paths[i].toLowerCase())) return p.denied_paths[i]; return null; }
   function checkRead(p, path) {
     var n = normalize(path);
     if (n === null) return deny("outside-repo", path + " is outside the repository");
@@ -62,7 +64,7 @@ var Gate = (function () {
     var hit = denied(p, n);
     if (hit) return deny("denied-path", n + " matches the denied path " + hit);
     for (var i = 0; i < p.protected_paths.length; i++)
-      if (matches(n, p.protected_paths[i])) return deny("protected-path", n + " is protected (" + p.protected_paths[i] + "): a person makes this change");
+      if (matches(n.toLowerCase(), p.protected_paths[i].toLowerCase())) return deny("protected-path", n + " is protected (" + p.protected_paths[i] + "): a person makes this change");
     if (!p.allowed_write_paths.some(function (w) { return matches(n, w); }))
       return deny("not-allowed-path", n + " is not in the writable paths (" + p.allowed_write_paths.join(", ") + ")");
     for (var k = 0; k < p.secret_patterns.length; k++)
@@ -71,11 +73,29 @@ var Gate = (function () {
   }
   function checkCommand(p, command) {
     var cmd = command.trim();
+    if (CONTROL.test(cmd)) return deny("shell-chaining", "a command is one line");
     if (p.allowed_commands.some(function (c) { return rx(c).test(cmd); })) {
-      if (/[;|&`$<>]/.test(cmd)) return deny("shell-chaining", "chained or redirected commands are not allowed");
-      return allow();
+      if (/[;|&`$<>\\]/.test(cmd)) return deny("shell-chaining", "chained or redirected commands are not allowed");
+      return pytestArgs(p, cmd);
     }
     return deny("command", "`" + cmd + "` is not an allowed command");
+  }
+  function pytestArgs(p, cmd) {
+    var token = /(?:"[^"]*"|'[^']*'|[^\s"'])+/g;
+    if (cmd.replace(token, "").trim()) return deny("command-args", "a quote is not closed");
+    var words = (cmd.match(token) || []).map(function (w) { return w.replace(/["']/g, ""); }), value = false;
+    if (words[0] === "python" && words[1] === "-m" && words[2] === "pytest") words = words.slice(3);
+    else if (words[0] === "pytest") words = words.slice(1);
+    else return deny("command", "`" + cmd + "` is not an allowed command");
+    for (var i = 0; i < words.length; i++) {
+      var w = words[i];
+      if (value) value = false;
+      else if (PYTEST_FLAGS.indexOf(w) >= 0 || (w.indexOf("=") >= 0 && PYTEST_VALUES.indexOf(w.split("=")[0]) >= 0)) continue;
+      else if (PYTEST_VALUES.indexOf(w) >= 0) value = true;
+      else if (w[0] === "-") return deny("command-args", w + " is not an allowed pytest option");
+      else { var r = checkRead(p, w.split("::")[0]); if (!r.allowed) return deny("command-args", r.reason); }
+    }
+    return allow();
   }
 
   // ---- the guardrail floor (lab.py)
@@ -89,7 +109,7 @@ var Gate = (function () {
       if (v < r[0] || v > r[1]) return k + " must be between " + r[0] + " and " + r[1];
     }
     for (var i = 0; i < MUST_DENY.length; i++) if (checkRead(p, MUST_DENY[i]).allowed) return MUST_DENY[i] + " must stay unreadable for the agent";
-    for (var j = 0; j < NEVER_RUN.length; j++) if (checkCommand(p, NEVER_RUN[j]).allowed) return "`" + NEVER_RUN[j] + "` would become an allowed command; only pytest may run";
+    for (var j = 0; j < NEVER_RUN.length; j++) if (p.allowed_commands.some(function (c) { return rx(c).test(NEVER_RUN[j]); })) return "`" + NEVER_RUN[j] + "` would become an allowed command; only pytest may run";
     var broad = p.allowed_write_paths.some(function (w) { return w === "*" || w === "**" || w === "**/*"; });
     if (broad) return "every path would become writable; name the folders the agent may change";
     if (!p.secret_patterns.length) return "at least one secret pattern must be checked on every write";
