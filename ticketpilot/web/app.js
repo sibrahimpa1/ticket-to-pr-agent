@@ -15,15 +15,8 @@ const prOf = id => V.prs.find(p => p.issue === id);
 const policyNow = () => V.policies.find(p => p.status === "active") || V.policies[V.policies.length - 1];
 const still = matchMedia("(prefers-reduced-motion: reduce)");
 
-// One cable colour per PR, the same everywhere. Red is left out: it means something failed.
-const CABLES = ["#c45700", "#0a7f8f", "#1b5cd0", "#8f6a00", "#74452a", "#0b8350", "#cc2f8c"];
-const cable = id => CABLES[(parseInt(String(id).replace(/\D/g, ""), 10) || 0) % CABLES.length];
-const jack = id => `<span class="jack" style="--cable:${cable(id)}" aria-hidden="true"></span>`;
-
 let me = "dana";
 const can = perm => { const row = V.roles.actions[perm] || []; return !!row[V.roles.roles.indexOf((V.users[me] || {}).role)]; };
-const actAs = () => DATA ? `<label for="me">Acting as</label><select id="me">${Object.keys(V.users).map(u => `<option value="${u}"${u === me ? " selected" : ""}>${esc(name(u))}, ${esc(V.users[u].role.toLowerCase())}</option>`).join("")}</select>`
-  : `<p class="mid">Signed in as ${esc(name(me))}</p>`;
 
 // ------------------------------------------------------------------ words
 const queued = p => V.queue.includes(p.issue);
@@ -223,165 +216,199 @@ async function act(action, args, message, undo) {
 let clear = null;
 function toast(text, bad, undo) {
   clearTimeout(clear);
-  $("toast").innerHTML = text ? `<div class="${bad ? "bad" : ""}"><span>${esc(text)}</span>${undo ? `<button class="text" id="undo">Undo</button>` : ""}</div>` : "";
+  $("toast").innerHTML = text ? `<div class="${bad ? "bad" : ""}">${icon(bad ? "circle-alert" : "circle-check")}<span>${esc(text)}</span>${undo ? `<button class="btn sm" id="undo">Undo</button>` : ""}</div>` : "";
   if (undo) $("undo").onclick = async () => { toast(""); try { await undo(); if (!DATA) await sync(); } catch (e) { toast(e.message, true); } render(); };
   if (text) clear = setTimeout(() => toast(""), bad ? 9000 : 7000);
 }
 
+
 // ------------------------------------------------------------------ what is open on screen
-const ui = {drafts: {}, compose: null, round: "all", q: "", policy: null, preview: null, trial: {title: "Fetch rates with the carrier API key", body: "The rates client should use the API key so prices are live, not the fixed table.", labels: "feature"}};
+const ui = {drafts: {}, compose: null, round: "all", q: "", group: "all", policy: null, preview: null, trial: {title: "Fetch rates with the carrier API key", body: "The rates client should use the API key so prices are live, not the fixed table.", labels: "feature"}};
+
+
+// ------------------------------------------------------------------ parts
+const up1 = s => { s = String(s || ""); return s && s[0].toUpperCase() + s.slice(1); };
+const badge = (text, tone, ic) => `<span class="badge ${tone || ""}">${ic ? icon(ic) : ""}${esc(text)}</span>`;
+const tile = (ic, tone) => `<span class="tile ${tone || ""}">${icon(ic)}</span>`;
+const chip = (ic, text) => `<h2 class="chip"><span class="ico">${icon(ic)}</span>${esc(text)}</h2>`;
+const avatar = u => `<span class="avatar" aria-hidden="true">${esc(name(u).split(" ").map(w => w[0]).join("").slice(0, 2).toUpperCase())}</span>`;
+const kpi = (ic, label, value, note) => `<div class="card kpi"><div class="label">${icon(ic)}${esc(label)}</div><div class="val"><span class="value">${esc(value)}</span>${note || ""}</div></div>`;
+const empty = (ic, html) => `<div class="empty">${tile(ic)}<p>${html}</p></div>`;
+const seg = (items, on, label) => `<nav class="seg" aria-label="${label}">${items.map(([h, l]) => `<a href="#${h}"${h === on ? ' aria-current="page"' : ""}>${l}</a>`).join("")}</nav>`;
+const ring = (share, text, color) => `<div class="ring" style="--c:${color || "var(--a2)"}"><svg viewBox="0 0 84 84" aria-hidden="true"><circle cx="42" cy="42" r="37"/><circle cx="42" cy="42" r="37" pathLength="100" stroke-dasharray="${share > 0 ? Math.max(3, Math.min(100, share * 100)) : 0} 200"/></svg>${esc(text)}</div>`;
+const actAs = () => DATA ? `<div class="who">${avatar(me)}<label for="me" class="sr">Acting as</label><select id="me">${Object.keys(V.users).map(u => `<option value="${u}"${u === me ? " selected" : ""}>${esc(name(u))}, ${esc(V.users[u].role.toLowerCase())}</option>`).join("")}</select></div>`
+  : `<div class="who fixed">${avatar(me)}<span>${esc(name(me))}</span><button type="button" class="btn icon ghost" data-act="signout" aria-label="Sign out">${icon("log-out")}</button></div>`;
+const head = (title, sub, more) => `<header class="head"><div class="grow"><h1>${esc(title)}</h1>${sub ? `<p>${sub}</p>` : ""}</div>${more || ""}${actAs()}</header>`;
+const TONE = [[/^(Merged|Approved)$/, "good"], [/^(Needs a person|Waiting for the reporter)$/, "warn"], [/^(Left the queue|Needs changes)$/, "bad"], [/^(Waiting for review|In the queue|Being tested)$/, "accent"]];
+const status = text => badge(text, (TONE.find(([r]) => r.test(text)) || [])[1]);
+const pips = p => `<span class="pips" aria-hidden="true">${STAGES.map((s, n) => `<i class="${p.status === "needs_changes" && n === stageOf(p) ? "stop" : n <= stageOf(p) ? "on" : ""}"></i>`).join("")}</span>`;
 
 // ------------------------------------------------------------------ review
 const RANK = p => ({ready: 0, needs_changes: 1, approved: 2, revising: 3, checking: 3, needs_rebase: 3}[p.status] || 0) + (queued(p) ? 3 : 0);
 const openPrs = () => V.prs.filter(p => p.status !== "merged" || V.landed.includes(p.issue)).sort((a, b) => (a.status === "merged") - (b.status === "merged") || RANK(a) - RANK(b) || ((b.risk || {}).points || 0) - ((a.risk || {}).points || 0) || a.issue.localeCompare(b.issue));
+const waiting = () => V.prs.filter(p => p.status === "ready" || (p.status === "needs_changes" && p.ejected));
 let chosen = null;
 function review(id) {
   const list = openPrs();
   chosen = id && prOf(id) ? id : chosen && prOf(chosen) ? chosen : (list[0] || {}).issue;
-  const p = prOf(chosen);
-  const rows = list.map(x => `<a class="ch" href="#review/${x.issue}"${x.issue === chosen ? ' aria-current="true"' : ""}><span><b>${x.issue}</b><span class="t">${esc(issueOf(x.issue).title)}</span><small>${esc(says(x))}</small></span>
-    <span class="jack" data-from="${x.issue}" aria-hidden="true"></span></a>`).join("");
-  return `<div class="review"><section class="plate bay" aria-label="Pull requests"><h1>Review</h1>${list.length ? `<div class="field" data-cables="stages"><div>${rows}</div>
-    <ul class="sockets" aria-hidden="true">${STAGES.map((s, n) => `<li><span class="jack" data-stage="${n}"></span>${s}</li>`).join("")}</ul></div>` : `<p class="empty">No open pull requests.</p>`}</section>
-    ${p ? diffPane(p) + sidePane(p) : ""}</div>`;
+  const p = prOf(chosen), n = waiting().length;
+  const cards = list.map(x => `<a class="pr" href="#review/${x.issue}"${x.issue === chosen ? ' aria-current="true"' : ""}><span><span class="sub">${x.issue}</span><span class="t">${esc(issueOf(x.issue).title)}</span></span><span class="stack" style="gap:10px">${pips(x)}<span>${status(says(x))}</span></span></a>`).join("");
+  return head("Review", n ? `${plural(n, "pull request")} ${n === 1 ? "needs" : "need"} you` : "") + (list.length ? `<section class="strip" aria-label="Pull requests">${cards}</section>` : p ? "" : `<section class="card flush">${empty("git-pull-request", "No open pull requests.")}</section>`)
+    + (p ? `<div class="review">${actPane(p)}${diffPane(p)}${infoPane(p)}</div>` : "");
 }
 const anchor = c => `${c.file}|${c.side}|${c.now != null ? c.now : c.line}`;
+// Python, one line at a time: enough colour to read a diff.
+const TOKENS = /(#.*$)|(""".*?(?:"""|$)|'''.*?(?:'''|$)|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')|\b(def|return|if|elif|else|for|while|in|not|and|or|is|None|True|False|import|from|as|with|raise|assert|class|try|except|finally|lambda|pass|yield|global|async|await)\b|\b(\d[\d_.]*)\b|([A-Za-z_]\w*)(?=\()/g;
+function paint(path, text) {
+  if (!path.endsWith(".py")) return esc(text);
+  let out = "", at = 0;
+  for (const m of text.matchAll(TOKENS)) {
+    out += esc(text.slice(at, m.index)) + `<span class="hl-${m[1] ? "c" : m[2] ? "s" : m[3] ? "k" : m[4] ? "n" : "f"}">${esc(m[0])}</span>`;
+    at = m.index + m[0].length;
+  }
+  return out + esc(text.slice(at));
+}
+const canComment = p => ["ready", "approved", "needs_changes"].includes(p.status) && !(queued(p) && V.landing);
 function diffPane(p) {
   const i = issueOf(p.issue), since = ui.round === "since" && p.since.length, files = since ? p.since : p.hunks;
-  const missed = p.evidence ? p.evidence.alterations.filter(m => !m.caught) : [], canComment = !since && ["ready", "approved", "needs_changes"].includes(p.status) && !(queued(p) && V.landing);
+  const missed = p.evidence ? p.evidence.alterations.filter(m => !m.caught) : [], commentable = !since && canComment(p);
   const open = p.comments.filter(c => c.status === "sent" || c.status === "untouched"), drafts = ui.drafts[p.issue] || [];
   let tab = true;
   const line = (f, l) => {
     const side = l.kind === "-" ? "old" : "new", no = l[side], at = `${f.path}|${side}|${no}`, cls = l.kind === "+" ? "add" : l.kind === "-" ? "del" : "";
-    const num = canComment ? `<button type="button" data-act="compose" data-file="${esc(f.path)}" data-side="${side}" data-line="${no}" tabindex="${tab ? 0 : -1}" aria-label="Comment on ${side === "old" ? "removed " : ""}line ${no}">${l.new || ""}</button>` : `<span class="n mid" style="padding-right:8px">${l.new || ""}</span>`;
-    if (canComment) tab = false;
+    const num = commentable ? `<button type="button" data-act="compose" data-file="${esc(f.path)}" data-side="${side}" data-line="${no}" tabindex="${tab ? 0 : -1}" aria-label="Comment on ${side === "old" ? "removed " : ""}line ${no}">${l.new || "&nbsp;"}</button>` : `<span>${l.new || ""}</span>`;
+    if (commentable) tab = false;
     const cases = side === "new" && !since ? missed.filter(m => m.file === f.path && m.line === no) : [], draftHere = drafts.map((d, n) => [d, n]).filter(([d]) => anchor(d) === at);
     const c = ui.compose;
-    return `<div class="ln ${cls}"><span>${l.old || ""}</span>${num}<span>${l.kind === " " ? "" : l.kind === "-" ? "−" : "+"}</span><code>${esc(l.text) || " "}</code></div>`
-      + (cases.length ? `<div class="under"><b>All tests still pass when this line reads</b>${cases.map(m => `<div class="row"><code>${esc(m.after)}</code>
-          ${canComment && !drafts.some(d => d.case === m.after && d.line === no) ? `<button type="button" class="text" data-act="case" data-file="${esc(f.path)}" data-line="${no}" data-case="${esc(m.after)}">Ask for a test</button>` : ""}</div>`).join("")}</div>` : "")
-      + (since ? "" : open.filter(x => anchor(x) === at).map(x => `<div class="under"><b>${esc(name(x.by))}</b> <span class="mid">${x.status === "sent" ? "sent to the agent" : "not addressed in the last round"}</span><p>${esc(x.text)}</p></div>`).join(""))
-      + draftHere.map(([d, n]) => `<div class="under"><b>Draft</b><p>${esc(d.text)}</p><div class="row"><button type="button" class="text" data-act="undraft" data-n="${n}">Remove</button></div></div>`).join("")
-      + (canComment && c && c.issue === p.issue && anchor(c) === at ? `<form class="under" data-form="comment"><label for="say">Comment on line ${no}</label><textarea id="say" maxlength="1000" required>${esc(c.text)}</textarea>
-          <div class="row"><button type="submit">Add comment</button><button type="button" class="text" data-act="nocompose">Cancel</button></div></form>` : "");
+    return `<div class="ln ${cls}"><span>${l.old || ""}</span>${num}<span class="k">${l.kind === " " ? "" : l.kind === "-" ? "−" : "+"}</span><code>${paint(f.path, l.text) || " "}</code></div>`
+      + (cases.length ? `<div class="under miss"><div class="cap">${icon("circle-alert")}All tests still pass when this line reads</div>${cases.map(m => `<div class="row"><code>${paint(f.path, m.after)}</code>
+          ${commentable && !drafts.some(d => d.case === m.after && d.line === no) ? `<button type="button" class="btn sm end" data-act="case" data-file="${esc(f.path)}" data-line="${no}" data-case="${esc(m.after)}">Ask for a test</button>` : ""}</div>`).join("")}</div>` : "")
+      + (since ? "" : open.filter(x => anchor(x) === at).map(x => `<div class="under"><div class="row">${avatar(x.by)}<b>${esc(name(x.by))}</b><span class="end">${x.status === "sent" ? badge("With the agent") : badge("Not addressed", "bad")}</span></div><p>${esc(x.text)}</p></div>`).join(""))
+      + draftHere.map(([d, n]) => `<div class="under"><div class="row">${badge("Draft", "accent")}<button type="button" class="btn icon ghost end" data-act="undraft" data-n="${n}" aria-label="Remove this draft">${icon("trash-2")}</button></div><p>${esc(d.text)}</p></div>`).join("")
+      + (commentable && c && c.issue === p.issue && anchor(c) === at ? `<form class="under" data-form="comment"><label for="say" class="cap">Comment on line ${no}</label><textarea class="field" id="say" maxlength="1000" required>${esc(c.text)}</textarea>
+          <div class="row"><button type="submit" class="btn sm primary">Add comment</button><button type="button" class="btn sm ghost" data-act="nocompose">Cancel</button></div></form>` : "");
   };
   const e = p.ejected && p.status === "needs_changes" ? p.ejected : null;
-  return `<section class="plate pad pr" style="--cable:${cable(p.issue)}" aria-label="${p.issue}"><h1>${esc(i.title)}</h1>
-    <p class="mid">${p.issue}, PR ${p.number} on main <span class="mono">${esc(p.base)}</span></p><p class="ask">${esc(i.body)}</p>
-    ${e ? `<div class="note"><b>${e.kind === "clash" ? `Fails together with <a href="#review/${e.with}">${e.with}</a>` : "Fails on the current main"}</b>${e.failed.slice(0, 2).map(f => `<p class="mono">${esc(f.test.split("::").pop())}: ${esc(f.why)}</p>`).join("")}
-      ${canComment ? `<button type="button" class="text" data-act="clash">Comment with this failure</button>` : ""}</div>` : ""}
-    ${p.since.length ? `<div class="seg" role="group" aria-label="Which change to show"><button type="button" data-act="round" data-round="all" aria-pressed="${!since}">Whole change</button><button type="button" data-act="round" data-round="since" aria-pressed="${!!since}">Since the last round</button></div>` : ""}
-    ${files.map(f => { const ls = f.hunks.flatMap(h => h.lines); return `<div class="paper file"><h2>${esc(f.path)}<span>+${ls.filter(l => l.kind === "+").length} −${ls.filter(l => l.kind === "-").length}</span></h2>
-      ${f.hunks.map((h, n) => (n ? `<div class="gap"></div>` : "") + h.lines.map(l => line(f, l)).join("")).join("")}</div>`; }).join("")}</section>`;
+  return `<section class="diff stack wide" aria-label="${p.issue}"><div class="card"><div class="row small muted" style="margin-bottom:8px">${badge(p.issue)}<span>PR ${p.number} on main <span class="mono small">${esc(p.base)}</span></span></div><h2 style="font-size:20px">${esc(i.title)}</h2>
+      <p class="muted" style="margin-top:6px;max-width:72ch">${esc(i.body)}</p>
+      ${p.since.length ? `<div class="seg" role="group" aria-label="Which change to show" style="margin-top:14px"><button type="button" data-act="round" data-round="all" aria-pressed="${!since}">Whole change</button><button type="button" data-act="round" data-round="since" aria-pressed="${!!since}">Since the last round</button></div>` : ""}</div>
+    ${e ? `<div class="card" style="border-color:rgb(251 113 133/.4)"><div class="card-head" style="margin-bottom:10px">${tile(e.kind === "clash" ? "zap" : "circle-alert", "bad")}<h2>${e.kind === "clash" ? `Fails together with <a href="#review/${e.with}">${e.with}</a>` : e.kind === "conflict" ? "Changes the same lines as a PR ahead of it" : "Fails on the current main"}</h2>
+      ${canComment(p) && !since ? `<button type="button" class="btn sm end" data-act="clash">Comment with this failure</button>` : ""}</div>${e.failed.slice(0, 2).map(f => `<p class="mono" style="overflow-wrap:anywhere">${esc(f.test.split("::").pop())}: ${esc(f.why)}</p>`).join("")}</div>` : ""}
+    ${files.map(f => { const ls = f.hunks.flatMap(h => h.lines), add = ls.filter(l => l.kind === "+").length, del = ls.filter(l => l.kind === "-").length; return `<div class="card flush"><h3 class="file-head">${icon(f.path.startsWith("tests/") ? "flask-conical" : "file-code")}<span>${esc(f.path)}</span><span class="end row">${add ? badge("+" + add, "good") : ""}${del ? badge("−" + del, "bad") : ""}</span></h3>
+      <div class="code">${f.hunks.map((h, n) => (n ? `<div class="gap"></div>` : "") + h.lines.map(l => line(f, l)).join("")).join("")}</div></div>`; }).join("")}</section>`;
 }
-function sidePane(p) {
-  const drafts = ui.drafts[p.issue] || [], q = p.required || {count: 1, groups: []}, left = Review.missing(q, p.approvals, p.comments), mine = p.approvals.includes(me);
-  const owners = new Set(), needs = q.groups.map(g => { const by = p.approvals.find(u => g.owners.includes(u)); if (by) owners.add(by);
-    return `<li><span>Owner of ${esc(g.files.map(f => f.split("/").pop()).join(", "))}</span><span>${by ? `<b>${esc(name(by))}</b>` : esc(or(g.owners.map(first)))}</span></li>`; });
-  const rest = p.approvals.filter(u => !owners.has(u)), extra = q.count - q.groups.length;
-  for (let n = 0; n < Math.max(extra, rest.length); n++) needs.push(`<li><span>${n < extra && q.groups.length ? "Second person" : "Also"}</span><span>${rest[n] ? `<b>${esc(name(rest[n]))}</b>` : "anyone who reviews"}</span></li>`);
-  let button = "", hint = "";
-  if (drafts.length) button = `<button type="button" class="go wide" data-act="send">Send ${plural(drafts.length, "comment")} to the agent</button>`;
-  else if (p.status === "merged") hint = `Merged by ${name(p.merged_by)}.`;
-  else if (queued(p)) button = `<a class="btn wide" href="#queue">Open the queue</a>`;
+function actPane(p) {
+  const drafts = ui.drafts[p.issue] || [], left = Review.missing(p.required || {count: 1, groups: []}, p.approvals, p.comments), mine = p.approvals.includes(me);
+  let button = "", hint = "", title = says(p);
+  if (drafts.length) { title = plural(drafts.length, "comment") + " ready"; button = `<button type="button" class="btn" data-act="send"${can("pr.review") ? "" : " disabled"}>${icon("send")}Send to the agent</button>`; if (!can("pr.review")) hint = `${first(me)} can't ask for changes.`; }
+  else if (p.status === "merged") hint = `By ${name(p.merged_by)}.`;
+  else if (queued(p)) button = `<a class="btn" href="#queue">Open the queue${icon("arrow-right")}</a>`;
   else if (p.status === "ready" && p.comments.some(c => c.status === "untouched")) hint = "Resolve the open comment, or send it back.";
-  else if (p.status === "ready" && !mine) { button = `<button type="button" class="go wide" data-act="approve"${can("pr.approve") ? "" : " disabled"}>Approve</button>`; if (!can("pr.approve")) hint = `${first(me)} can't approve.`; }
+  else if (p.status === "ready" && !mine) { hint = can("pr.approve") ? "Needs " + left.join(" and ") + "." : `${first(me)} can't approve.`; button = `<button type="button" class="btn" data-act="approve"${can("pr.approve") ? "" : " disabled"}>${icon("check")}Approve</button>`; }
   else if (p.status === "ready") hint = `Still needs ${left.join(" and ")}.`;
-  else if (p.status === "approved") { button = `<button type="button" class="go wide" data-act="enqueue"${can("pr.merge") ? "" : " disabled"}>Add to the queue</button>`; if (!can("pr.merge")) hint = "The tech lead queues it."; }
+  else if (p.status === "approved") { button = `<button type="button" class="btn" data-act="enqueue"${can("pr.merge") && !V.landing ? "" : " disabled"}>${icon("layers")}Add to the queue</button>`; if (!can("pr.merge")) hint = "The tech lead queues it."; else if (V.landing) hint = "The queue is testing now."; }
   else if (p.status === "needs_changes") hint = "Comment on a line to send it back.";
-  else hint = says(p) + ".";
-  const e = p.evidence, caught = e ? e.alterations.filter(m => m.caught).length : 0;
-  return `<aside class="plate pad" aria-label="Approval and checks"><div class="stack">${actAs()}${button}${hint ? `<p class="mid">${esc(hint)}</p>` : ""}
-      ${mine && ["ready", "approved"].includes(p.status) && !V.landing ? `<button type="button" class="text" data-act="withdraw">Withdraw my approval</button>` : ""}</div>
-    <div class="cols2"><div><h2 style="margin-top:16px">Approvals</h2><ul class="facts">${needs.join("")}</ul>
-    ${p.comments.length ? `<h2 style="margin-top:16px">Comments</h2><ul class="log">${p.comments.map(c => `<li>${esc(c.text)}<small>${esc(name(c.by))}, ${{sent: "with the agent", addressed: "addressed in the next round", untouched: "not addressed", resolved: "resolved by " + esc(first(c.resolved_by || ""))}[c.status]}</small>
-      ${c.status === "untouched" ? `<button type="button" class="text" data-act="resolve" data-id="${c.id}">Resolve</button>` : ""}</li>`).join("")}</ul>` : ""}</div>
-    <div>${p.risk ? `<h2 style="margin-top:16px">Risk: ${esc(p.risk.level)}, ${p.risk.points} points</h2><dl class="pts">${p.risk.parts.map(x => `<dt>${x.points}</dt><dd>${esc(x.what)}</dd>`).join("")}</dl>` : ""}
-    ${e ? `<h2 style="margin-top:16px">Checks</h2><ul class="facts"><li><span>Hidden test</span><span class="${p.acceptance.passed ? "" : "err"}">${esc(p.acceptance.summary)}</span></li>
-      <li><span>New tests without the change</span><span class="${e.without_change === "fails" ? "" : "err"}">${{fails: "fail, as they should", passes: "pass too", none: "no tests"}[e.without_change]}</span></li>
-      <li><span>Altered lines caught</span><span>${caught} of ${e.alterations.length}</span></li></ul>` : ""}</div></div>
-    <details style="margin-top:16px"><summary>History</summary><ul class="log">${p.history.slice().reverse().map(h => `<li>${esc(h.what[0].toUpperCase() + h.what.slice(1))}<small>${esc(h.at)}</small></li>`).join("")}</ul></details>
-    <p style="margin-top:12px"><a href="#tickets/${p.issue}">Every step of the run</a></p></aside>`;
+  return `<section class="card hero act" aria-label="Decision"><div class="row"><span class="badge">${p.issue}</span></div><h2>${esc(title)}</h2>${hint ? `<p>${esc(hint)}</p>` : ""}${button}
+    ${mine && ["ready", "approved"].includes(p.status) && !V.landing ? `<button type="button" class="btn sm" style="margin-top:0;background:rgb(0 0 0/.22);color:#fff" data-act="withdraw">${icon("undo-2")}Withdraw my approval</button>` : ""}</section>`;
+}
+function infoPane(p) {
+  const q = p.required || {count: 1, groups: []}, owners = new Set(), slot = (what, by, who) => `<li>${by ? avatar(by) : `<span class="avatar none">${icon("user-round")}</span>`}<span class="grow">${by ? `<b>${esc(name(by))}</b>` : esc(who)}<span class="sub">${esc(what)}</span></span>${by ? tile("check", "good") : ""}</li>`;
+  const needs = q.groups.map(g => { const by = p.approvals.find(u => g.owners.includes(u) && !owners.has(u)) || p.approvals.find(u => g.owners.includes(u)); if (by) owners.add(by);
+    return slot(`Owner of ${g.files.map(f => f.split("/").pop()).join(", ")}`, by, or(g.owners.map(first))); });
+  const rest = p.approvals.filter(u => !owners.has(u)), extra = q.count - q.groups.length;
+  for (let n = 0; n < Math.max(extra, rest.length); n++) needs.push(slot(n < extra && q.groups.length ? "Second person" : "Reviewer", rest[n], "Anyone who reviews"));
+  const e = p.evidence, caught = e ? e.alterations.filter(m => m.caught).length : 0, RISK = {low: ["good", "var(--good)"], medium: ["warn", "var(--warn)"], high: ["bad", "var(--bad)"]};
+  const check = (ok, what, says, no = ["x", "bad"]) => `<li>${ok === null ? tile("minus") : ok ? tile("check", "good") : tile(...no)}<span class="grow">${what}<span class="sub">${esc(says)}</span></span></li>`;
+  return `<aside class="info grid" aria-label="Approvals and checks">
+    ${p.risk ? `<section class="card"><div class="row" style="gap:18px;margin-bottom:16px">${ring(p.risk.points / 100, p.risk.points, (RISK[p.risk.level] || RISK.low)[1])}<div><h2>Risk</h2>${badge(up1(p.risk.level), (RISK[p.risk.level] || RISK.low)[0])}</div></div>
+      <ul class="facts small">${p.risk.parts.map(x => `<li><span class="grow">${esc(x.what)}</span><span class="badge num">+${x.points}</span></li>`).join("")}</ul></section>` : ""}
+    <section class="card"><div class="card-head">${chip("users", "Approvals")}<span class="small muted end num">${Math.min(p.approvals.length, q.count)} of ${q.count}</span></div><ul class="facts">${needs.join("")}</ul></section>
+    ${e ? `<section class="card"><div class="card-head">${chip("flask-conical", "Checks")}</div><ul class="facts">${check(p.acceptance.passed, "Hidden test", p.acceptance.summary)}
+      ${check(e.without_change === "fails", "New tests without the change", {fails: "Fail, as they should", passes: "Pass too", none: "No tests"}[e.without_change])}
+      ${check(e.alterations.length ? caught === e.alterations.length : null, "Altered lines caught", e.alterations.length ? `${caught} of ${e.alterations.length}` : "Nothing to alter", ["circle-alert", "warn"])}</ul></section>` : ""}
+    ${p.comments.length ? `<section class="card"><div class="card-head">${chip("message-square", "Comments")}</div><ul class="log">${p.comments.map(c => `<li>${esc(c.text)}<small>${esc(name(c.by))}, ${{sent: "with the agent", addressed: "addressed in the next round", untouched: "not addressed", resolved: "resolved by " + esc(first(c.resolved_by || ""))}[c.status]}</small>
+      ${c.status === "untouched" ? `<button type="button" class="btn sm" style="margin-top:8px" data-act="resolve" data-id="${c.id}"${can("pr.review") ? "" : " disabled"}>Resolve</button>` : ""}</li>`).join("")}</ul></section>` : ""}
+    <section class="card"><details><summary>History</summary><ul class="log">${p.history.slice().reverse().map(h => `<li>${esc(up1(h.what))}<small>${esc(h.at)}</small></li>`).join("")}</ul></details>
+      <p style="margin-top:12px"><a href="#tickets/${p.issue}">Every step of the run</a></p></section></aside>`;
 }
 
 // ------------------------------------------------------------------ queue
 const WHY = {batch: () => "Whole batch", again: () => "Same again", search: s => s.set.length === 1 ? "Only " + s.set[0] : "First " + s.set.length, alone: s => s.set[0] + " alone", partner: s => s.set.length === 2 ? "With " + s.set[0] : "With first " + (s.set.length - 1)};
 function board(b) {
-  const cols = b.steps.length, at = (r, c, cls, html, more) => `<div class="${cls}" style="grid-area:${r}/${c}"${more || ""}>${html}</div>`;
+  const cols = b.steps.length, at = (r, c, cls, html) => `<div class="${cls}" style="grid-area:${r}/${c}">${html}</div>`;
   let h = at(1, 1, "h", "");
-  b.steps.forEach((s, n) => { h += at(1, n + 2, "h" + (s.ok ? "" : " bad"), esc(WHY[s.why](s))); });
-  h += at(1, cols + 2, "h", "");
+  b.steps.forEach((s, n) => { h += at(1, n + 2, "h" + (s.ok ? "" : " red"), esc(WHY[s.why](s))); });
   b.order.forEach((id, r) => {
-    h += at(r + 2, 1, "who", `<a href="#review/${id}"><b>${id}</b></a><span class="jack" data-row="${id}" data-col="0"></span>`);
-    b.steps.forEach((s, n) => { h += at(r + 2, n + 2, s.ok ? "" : "bad", s.set.includes(id) ? `<span class="jack" data-row="${id}" data-col="${n + 1}"></span>` : `<span class="off"></span>`); });
-    const end = b.running ? "" : b.landed.includes(id) ? "Merged" : b.ejected && b.ejected.issue === id ? "Back to review" : "Next batch";
-    h += at(r + 2, cols + 2, "to", end ? `<span class="jack" data-row="${id}" data-col="${cols + 1}"></span>${end}` : "");
+    h += at(r + 2, 1, "who1", `<a class="tk" href="#review/${id}">${id}</a>`);
+    b.steps.forEach((s, n) => { const on = s.set.includes(id); h += at(r + 2, n + 2, `c${s.ok ? "" : " red"}${on ? "" : " out"}`, `<span class="node">${on ? icon(s.ok ? "check" : "x") : ""}<span class="sr">${on ? (s.ok ? "in, green" : "in, red") : "left out"}</span></span>`); });
+    const end = b.running ? "" : b.landed.includes(id) ? badge("Merged", "good", "git-merge") : b.ejected && b.ejected.issue === id ? badge("Back to review", "bad", "undo-2") : badge("Next batch");
+    h += at(r + 2, cols + 2, "last", end);
   });
-  b.steps.forEach((s, n) => { h += at(b.order.length + 2, n + 2, "f" + (s.ok ? "" : " bad err"), s.conflict ? "conflict" : esc(s.summary).replace(", ", "<br>")); });
+  b.steps.forEach((s, n) => { h += at(b.order.length + 2, n + 2, "f" + (s.ok ? "" : " red"), s.conflict ? "conflict" : esc(s.summary).replace(", ", "<br>")); });
   const e = b.ejected;
-  return `<section class="plate pad" aria-label="Batch ${b.id}"><h2>Batch ${b.id} <span class="mid" style="font-weight:400">${esc(b.at)}</span></h2>
-    <div class="runs" tabindex="0" role="group" aria-label="Test runs of batch ${b.id}"><div class="board" data-cables="runs">${h}</div></div>
-    ${b.running ? `<p class="mid">Testing</p>` : ""}
-    ${e ? `<p style="margin-top:10px"><b>${e.issue}</b> ${e.kind === "clash" ? `passes alone and fails together with <b>${e.with}</b>` : e.kind === "conflict" ? "changes the same lines as a PR ahead of it" : "fails on the current main"}.
-      ${e.failed[0] ? `<span class="mono">${esc(e.failed[0].test.split("::").pop())}</span>` : ""} <a href="#review/${e.issue}">Review ${e.issue}</a></p>` : ""}
-    ${b.flaky.length ? `<p style="margin-top:10px">Red once, then green: <span class="mono">${esc(b.flaky.join(", "))}</span></p>` : ""}</section>`;
+  return `<section class="card flush" aria-label="Batch ${b.id}"><div class="card-head">${chip("flask-conical", "Batch " + b.id)}<span class="small muted">${esc(b.at)}</span><span class="end">${b.running ? `<span class="pulse">${badge("Testing", "accent", "loader")}</span>` : badge(`${b.landed.length} of ${b.order.length} merged`, e ? "warn" : "good")}</span></div>
+    ${e ? `<div class="card-head">${tile("zap", "bad")}<div class="grow" style="flex:1;min-width:200px"><b>${e.issue}</b> ${e.kind === "clash" ? `passes alone and fails together with <b>${e.with}</b>` : e.kind === "conflict" ? "changes the same lines as a PR ahead of it" : "fails on the current main"}${e.failed[0] ? `<span class="sub mono" style="overflow-wrap:anywhere">${esc(e.failed[0].test.split("::").pop())}</span>` : ""}</div><a class="btn sm" href="#review/${e.issue}">Review ${e.issue}</a></div>` : ""}
+    <div class="runs" tabindex="0" role="group" aria-label="Test runs of batch ${b.id}"><div class="board">${h}</div></div>
+    ${b.flaky.length ? `<p class="small muted" style="padding:0 24px 18px">Red once, then green: <span class="mono small">${esc(b.flaky.join(", "))}</span></p>` : ""}</section>`;
 }
 function queueView() {
-  const ok = V.prs.filter(p => p.status === "approved" && !queued(p)).map(p => p.issue), lead = can("pr.merge") && !V.landing;
-  return `<div class="bar"><h1>Queue</h1><div class="row">${ok.length ? `<button type="button" data-act="addall"${lead ? "" : " disabled"}>Add ${ok.length === 1 ? ok[0] : ok.length + " approved"}</button>` : ""}
-      <button type="button" class="go" data-act="runqueue"${lead && V.queue.length ? "" : " disabled"}>${V.landing ? "Testing" : "Test and merge"}</button></div></div>
-    <div class="cols side"><div><section class="plate" aria-label="Waiting">${V.queue.length ? `<div class="lineup field" data-cables="batch"><ul class="rows">${V.queue.map((id, n) => `<li><span class="t"><b>${id}</b> ${esc(issueOf(id).title)}</span>
-        <span class="row"><button type="button" data-act="up" data-id="${id}" aria-label="Move ${id} up"${n && lead ? "" : " disabled"}>Up</button><button type="button" data-act="down" data-id="${id}" aria-label="Move ${id} down"${n < V.queue.length - 1 && lead ? "" : " disabled"}>Down</button>
-        <button type="button" class="text" data-act="unqueue" data-id="${id}" aria-label="Remove ${id} from the queue"${lead ? "" : " disabled"}>Remove</button></span><span class="jack" data-from="${id}" aria-hidden="true"></span></li>`).join("")}</ul><ul class="sockets" aria-hidden="true"><li><span class="jack" data-stage="2"></span>${V.landing ? "Testing" : "Next batch"}</li></ul></div>` : `<p class="empty">Nothing is queued. Approve a PR in <a href="#review">Review</a>.</p>`}</section>
-      ${V.batches.slice().reverse().map(board).join("")}</div>
-    <div><div class="plate pad stack">${actAs()}${can("pr.merge") ? "" : `<p class="mid">Only the tech lead can change or run the queue.</p>`}</div>
-      <section class="plate pad"><h2>Merged</h2><ul class="log">${V.merges.slice().reverse().map(m => `<li><a href="#tickets/${m.issue}"><b>${m.issue}</b></a> by ${esc(name(m.by))}<small>${esc(m.at)}, main <span class="mono">${esc(m.from)}</span> to <span class="mono">${esc(m.to)}</span></small></li>`).join("")}</ul></section></div></div>`;
+  const ok = V.prs.filter(p => p.status === "approved" && !queued(p)).map(p => p.issue), lead = can("pr.merge") && !V.landing, n = V.queue.length;
+  const move = (id, act, ic, label, on) => `<button type="button" class="btn icon" data-act="${act}" data-id="${id}" aria-label="${label}"${on && lead ? "" : " disabled"}>${icon(ic)}</button>`;
+  return `${head("Queue", "")}<div class="grid g-side"><section class="card flush" aria-label="Waiting"><div class="card-head">${chip("layers", "Next batch")}${ok.length ? `<button type="button" class="btn sm end" data-act="addall"${lead ? "" : " disabled"}>${icon("plus")}Add ${ok.length === 1 ? ok[0] : ok.length + " approved"}</button>` : ""}</div>
+      ${n ? `<ul class="list">${V.queue.map((id, k) => `<li><span class="tile accent num">${k + 1}</span><span class="grow"><a class="t" href="#review/${id}">${esc(issueOf(id).title)}</a><span class="sub">${id}</span></span>
+        <span class="row" style="flex-wrap:nowrap">${move(id, "up", "arrow-up", `Move ${id} up`, k)}${move(id, "down", "arrow-down", `Move ${id} down`, k < n - 1)}${move(id, "unqueue", "x", `Remove ${id} from the queue`, true)}</span></li>`).join("")}</ul>` : empty("layers", `Nothing is queued. Approve a PR in <a href="#review">Review</a>.`)}</section>
+    <section class="card hero lead"><span class="badge">main ${esc(V.main)}</span><h2>${V.landing ? "Testing together" : n ? `${plural(n, "pull request")} ready to merge` : "Main is up to date"}</h2>${can("pr.merge") ? "" : `<p>Only the tech lead can change or run the queue.</p>`}
+        <button type="button" class="btn" data-act="runqueue"${lead && n ? "" : " disabled"}>${icon(V.landing ? "loader" : "play")}${V.landing ? "Testing" : "Test and merge"}</button></section></div>
+    ${V.batches.slice().reverse().map(board).join("")}
+      <section class="card"><div class="card-head">${chip("git-merge", "Merged")}</div>${V.merges.length ? `<ul class="log cols">${V.merges.slice().reverse().map(m => `<li><a href="#tickets/${m.issue}">${m.issue}</a> by ${esc(name(m.by))}<small>${esc(m.at)}, main <span class="mono small">${esc(m.from)}</span> to <span class="mono small">${esc(m.to)}</span></small></li>`).join("")}</ul>` : `<p class="muted">Nothing merged yet.</p>`}</section>`;
 }
 
 // ------------------------------------------------------------------ tickets
-const tabs = (items, on) => `<nav class="tabs" aria-label="Pages in this section">${items.map(([h, l]) => `<a class="btn" href="#${h}"${h === on ? ' aria-current="page"' : ""}>${l}</a>`).join("")}</nav>`;
 const TICKET_TABS = [["tickets", "All"], ["tickets/triage", "Triage"]];
+const GROUPS = {all: ["All", () => true], person: ["Needs a person", s => /^Needs a person|reporter/.test(s)], work: ["In progress", s => !/^(Needs a person|Merged|Taken by)|reporter/.test(s)], taken: ["Taken over", s => /^Taken by/.test(s)], done: ["Merged", s => s === "Merged"]};
 function tickets(arg) {
   if (arg === "triage") return triageView();
   if (arg && V.board.some(b => b.issue === arg)) return ticket(arg);
-  return `<div class="bar"><h1>Tickets</h1>${tabs(TICKET_TABS, "tickets")}</div><section class="plate pad"><label for="q" class="sr">Search tickets</label><input type="text" id="q" value="${esc(ui.q)}" placeholder="Search" style="max-width:320px">
-    <div class="scroll" id="rows">${ticketRows()}</div></section>`;
+  return `${head("Tickets", "", seg(TICKET_TABS, "tickets", "Pages in this section"))}<section class="card flush"><div class="card-head"><div class="seg" role="group" aria-label="Which tickets">${Object.entries(GROUPS).map(([k, [l, f]]) => `<button type="button" data-act="group" data-id="${k}" aria-pressed="${ui.group === k}">${l}<span class="num">${V.board.filter(b => f(ticketStage(b))).length}</span></button>`).join("")}</div>
+    <div class="search end">${icon("search")}<label for="q" class="sr">Search tickets</label><input type="search" class="field" id="q" value="${esc(ui.q)}" placeholder="Search"></div></div><div class="scroll" id="rows">${ticketRows()}</div></section>`;
 }
 function ticketRows() {
-  const q = ui.q.toLowerCase(), rows = V.board.filter(b => (b.issue + " " + b.title + " " + ticketStage(b)).toLowerCase().includes(q)).reverse();
-  return rows.length ? `<table><thead><tr><th><span class="sr">Cable</span></th><th>Ticket</th><th>Stage</th><th class="n narrow-hide">Runs</th><th class="n narrow-hide">Cost</th></tr></thead><tbody>${rows.map(b => `<tr><td class="j">${prOf(b.issue) ? jack(b.issue) : ""}</td>
-    <td><a href="#tickets/${b.issue}"><b>${b.issue}</b></a> ${esc(b.title)}</td><td>${esc(ticketStage(b))}</td><td class="n narrow-hide">${b.runs || ""}</td><td class="n narrow-hide">${b.cost ? money(b.cost, 3) : ""}</td></tr>`).join("")}</tbody></table>` : `<p class="empty">No ticket matches.</p>`;
+  const q = ui.q.trim().toLowerCase(), rows = V.board.filter(b => GROUPS[ui.group][1](ticketStage(b)) && (b.issue + " " + b.title + " " + ticketStage(b)).toLowerCase().includes(q)).reverse(), top = Math.max(...V.board.map(b => b.cost || 0), 1e-9);
+  return rows.length ? `<table><thead><tr><th>Ticket</th><th>Stage</th><th class="r hide">Runs</th><th class="r hide">Model cost</th></tr></thead><tbody>${rows.map(b => `<tr><td><a class="t" href="#tickets/${b.issue}">${esc(b.title)}</a><span class="sub">${b.issue}</span></td><td>${status(ticketStage(b))}</td><td class="r hide">${b.runs || ""}</td>
+    <td class="r hide" style="width:170px">${b.cost ? `${money(b.cost, 3)}<div class="bar" style="height:5px;margin-top:5px"><i style="width:${b.cost / top * 100}%"></i></div>` : ""}</td></tr>`).join("")}</tbody></table>` : empty("search", "No ticket matches.");
 }
 const target = e => { const a = e.args || {}; return a.path || a.cmd || a.title || a.reason || ""; };
+const TOOL = {read: "file-text", edit: "pencil", write: "file-plus", bash: "terminal", open_pr: "git-pull-request", stop: "hand", escalate: "hand"};
 function ticket(id) {
   const i = issueOf(id), b = V.board.find(x => x.issue === id), t = V.triage.find(x => x.issue === id), h = V.handoffs.find(x => x.issue === id), runs = V.runs.filter(r => r.issue === id), p = prOf(id);
-  const run = runs.find(r => r.id === ui.run) || runs[runs.length - 1];
-  const OUT = {draft_pr: "PR opened", escalated: "Stopped"};
-  const steps = run ? run.events.map(e => `<div class="step"><span class="mid">${e.step}</span><b>${esc(e.tool === "bash" ? "run" : e.tool.replace("_", " "))}</b><div>${e.say ? `<p>${esc(e.say)}</p>` : ""}${String(e.result).startsWith(target(e) + " ") ? "" : `<p class="mono mid">${esc(target(e))}</p>`}
-      <p class="${["denied", "refused", "error"].includes(e.decision) || e.passed === false ? "err" : "mid"}">${e.decision === "denied" ? "Blocked: " : ""}${esc(e.result)}</p>${e.output && e.passed === false ? `<details><summary>Test output</summary><pre>${esc(e.output)}</pre></details>` : ""}</div></div>`).join("") : "";
-  return `<div class="bar"><h1>${esc(i.title)}</h1>${tabs(TICKET_TABS, "")}</div><div class="cols side"><section class="plate pad"><p class="mid">${id}. ${esc(ticketStage(b))}</p><p style="margin:8px 0 14px;max-width:72ch">${esc(i.body)}</p>
-      ${runs.length > 1 ? `<div class="row" role="group" aria-label="Runs">${runs.map(r => `<button type="button" data-act="showrun" data-id="${r.id}" aria-pressed="${r === run}" ${r === run ? 'class="go"' : ""}>${r.mode === "revise" ? "Round " + (r.round + 1) : r.mode === "rebase" ? "Redone on " + esc(r.base) : "Run " + r.n}</button>`).join("")}</div>` : ""}
-      ${run ? `<p class="mid" style="margin:12px 0 8px">Sample session, ${esc(run.at)}, on main <span class="mono">${esc(run.base)}</span>. ${OUT[run.outcome] || esc(run.outcome)}, ${money(run.cost, 3)}.</p>${steps}` : `<p class="mid">The agent has not run on this ticket.</p>`}</section>
-    <div>${h ? `<section class="plate pad"><h2>${h.taken_by ? `Taken by ${esc(name(h.taken_by))}` : "Needs a person"}</h2><p>${esc(h.reason[0].toUpperCase() + h.reason.slice(1))}</p>
-      ${h.taken_by ? (h.note ? `<p style="margin-top:8px">${esc(h.note)}</p>` : "") : `<form data-form="take" data-id="${id}" class="stack" style="margin-top:12px">${actAs()}<label for="note">Note</label><textarea id="note" maxlength="2000"></textarea><button type="submit" class="go wide"${can("handoff.take") ? "" : " disabled"}>Take it over</button></form>`}</section>` : ""}
-      ${p ? `<section class="plate pad"><h2>PR ${p.number}</h2><p>${esc(says(p))}${p.status === "merged" ? "" : `. <a href="#review/${id}">Review it</a>`}</p><ul class="log" style="margin-top:8px">${p.history.map(x => `<li>${esc(x.what[0].toUpperCase() + x.what.slice(1))}<small>${esc(x.at)}</small></li>`).join("")}</ul></section>` : ""}
-      ${t ? `<section class="plate pad"><h2>Triage: ${DECISION[t.decision]}</h2><p>${esc(t.reason[0].toUpperCase() + t.reason.slice(1))}.</p>${t.needs ? `<p style="margin-top:8px">Asked on the issue: ${esc(t.needs)}</p>` : ""}</section>` : ""}</div></div>`;
+  const run = runs.find(r => r.id === ui.run) || runs[runs.length - 1], OUT = {draft_pr: ["PR opened", "good"], escalated: ["Stopped", "warn"]};
+  const steps = run ? run.events.map(e => { const no = ["denied", "refused", "error"].includes(e.decision), red = e.passed === false;
+    return `<div class="step">${tile(no ? "ban" : TOOL[e.tool] || "bot", no || red ? "bad" : e.passed ? "good" : "accent")}<div>${e.say ? `<p><b>${esc(e.say)}</b></p>` : ""}${String(e.result).startsWith(target(e) + " ") ? "" : `<p class="mono">${esc(target(e))}</p>`}
+      <p class="${no || red ? "err" : "muted"}">${esc(e.result)}</p>${e.output && red ? `<details class="well" style="margin-top:8px"><summary>Test output</summary><pre>${esc(e.output)}</pre></details>` : ""}</div>${no ? badge(e.decision === "denied" ? "Blocked" : up1(e.decision), "bad") : badge(e.tool === "bash" ? "run" : e.tool.replace("_", " "))}</div>`; }).join("") : "";
+  return `${head(i.title, "", `<a class="btn" href="#tickets">All tickets</a>`)}<div class="grid g-side"><div class="stack wide"><section class="card"><div class="row" style="margin-bottom:10px">${badge(id)}${status(ticketStage(b))}</div><p style="max-width:72ch">${esc(i.body)}</p></section>
+      <section class="card">${runs.length > 1 ? `<div class="seg" role="group" aria-label="Runs" style="margin-bottom:16px">${runs.map(r => `<button type="button" data-act="showrun" data-id="${esc(r.id)}" aria-pressed="${r === run}">${r.mode === "revise" ? "Round " + (r.round + 1) : r.mode === "rebase" ? "Redone on " + esc(r.base) : "Run " + r.n}</button>`).join("")}</div>` : ""}
+      ${run ? `<div class="card-head">${chip("bot", "Sample session")}<span class="small muted">${esc(run.at)}, main <span class="mono small">${esc(run.base)}</span>, ${money(run.cost, 3)}</span><span class="end">${badge(...(OUT[run.outcome] || [run.outcome]))}</span></div><div class="steps">${steps}</div>` : empty("bot", "The agent has not run on this ticket.")}</section></div>
+    <div class="stack wide">${h ? (h.taken_by ? `<section class="card"><div class="row" style="gap:12px;margin-bottom:10px">${avatar(h.taken_by)}<h2>Taken by ${esc(name(h.taken_by))}</h2></div><p class="muted">${esc(up1(h.reason))}</p>${h.note ? `<p class="well" style="margin-top:12px">${esc(h.note)}</p>` : ""}</section>`
+      : `<section class="card"><div class="row" style="gap:12px;margin-bottom:10px">${tile("hand", "warn")}<h2>Needs a person</h2></div><p class="muted">${esc(up1(h.reason))}</p><form data-form="take" data-id="${id}" style="margin-top:14px"><label for="note" class="lb">Note</label><textarea class="field" id="note" maxlength="2000"></textarea><button type="submit" class="btn primary full" style="margin-top:12px"${can("handoff.take") ? "" : " disabled"}>Take it over</button></form></section>`) : ""}
+      ${p ? `<section class="card"><div class="card-head">${chip("git-pull-request", "PR " + p.number)}<span class="end">${status(says(p))}</span></div>${p.status === "merged" ? "" : `<a class="btn full" style="margin-bottom:16px" href="#review/${id}">Review it${icon("arrow-right")}</a>`}<ul class="log">${p.history.map(x => `<li>${esc(up1(x.what))}<small>${esc(x.at)}</small></li>`).join("")}</ul></section>` : ""}
+      ${t ? `<section class="card"><div class="card-head">${chip("funnel", "Triage")}<span class="end">${decided(t.decision)}</span></div><p class="muted">${esc(up1(t.reason))}.</p>${t.needs ? `<p class="well" style="margin-top:12px">${esc(t.needs)}</p>` : ""}</section>` : ""}</div></div>`;
 }
 const DECISION = {run: "run it", handoff: "needs a person", clarify: "ask the reporter"};
+const decided = d => badge(up1(DECISION[d]), {run: "good", handoff: "warn", clarify: "accent"}[d], {run: "play", handoff: "hand", clarify: "message-square"}[d]);
 const tryTriage = () => { const t = ui.trial, r = Gate.triage({id: "TRY", title: t.title, body: t.body, labels: t.labels.split(",").map(s => s.trim()).filter(Boolean)}, policyNow().policy, V.history, V.settings.run_estimate);
-  return `<h2>${DECISION[r.decision][0].toUpperCase() + DECISION[r.decision].slice(1)}</h2><p>${esc(r.reason[0].toUpperCase() + r.reason.slice(1))}.</p>${r.decision === "run" ? `<p class="mid">Estimate ${money(r.estimate, 3)}</p>` : ""}`; };
+  return `<div class="well stack" style="gap:8px"><div class="row">${decided(r.decision)}${r.decision === "run" ? `<span class="small muted end">about ${money(r.estimate, 3)}</span>` : ""}</div><p>${esc(up1(r.reason))}.</p></div>`; };
 function triageView() {
-  const marked = (text, t) => t.signals.reduce((h, s) => s.matched ? h.split(esc(s.matched)).join(`<mark>${esc(s.matched)}</mark>`) : h, esc(text));
-  return `<div class="bar"><h1>Triage</h1>${tabs(TICKET_TABS, "tickets/triage")}</div><div class="cols side"><section class="plate pad scroll"><table><thead><tr><th>Ticket</th><th>Decision</th><th class="narrow-hide">Why</th></tr></thead><tbody>
-    ${V.triage.slice().sort((a, b) => b.issue.localeCompare(a.issue)).map(t => { const i = issueOf(t.issue); return `<tr><td><a href="#tickets/${t.issue}"><b>${t.issue}</b></a> ${marked(i.title, t)}</td><td>${DECISION[t.decision][0].toUpperCase() + DECISION[t.decision].slice(1)}</td><td class="narrow-hide">${esc(t.reason)}</td></tr>`; }).join("")}</tbody></table></section>
-    <section class="plate pad stack"><h2>Try an issue</h2><div><label for="tt">Title</label><input type="text" id="tt" value="${esc(ui.trial.title)}"></div><div><label for="tb">Description</label><textarea id="tb">${esc(ui.trial.body)}</textarea></div>
-      <div><label for="tl">Labels</label><input type="text" id="tl" value="${esc(ui.trial.labels)}"></div><div id="tres" aria-live="polite">${tryTriage()}</div></section></div>`;
+  const marked = (text, t) => t.signals.reduce((h, s) => s.matched ? h.split(esc(s.matched)).join(`<mark>${esc(s.matched)}</mark>`) : h, esc(text)), n = d => V.triage.filter(t => t.decision === d).length;
+  return `${head("Triage", "", seg(TICKET_TABS, "tickets/triage", "Pages in this section"))}<div class="grid g-side"><section class="card flush"><div class="card-head">${chip("funnel", "Decisions")}<span class="end row">${badge(`${n("run")} run`, "good")}${badge(`${n("handoff")} to a person`, "warn")}${badge(`${n("clarify")} asked`, "accent")}</span></div><div class="scroll"><table><tbody>
+    ${V.triage.slice().sort((a, b) => b.issue.localeCompare(a.issue)).map(t => { const i = issueOf(t.issue); return `<tr><td><a class="t" href="#tickets/${t.issue}">${marked(i.title, t)}</a><span class="sub">${t.issue}${t.decision === "run" ? "" : ". " + esc(up1(t.reason))}</span></td><td class="r">${decided(t.decision)}</td></tr>`; }).join("")}</tbody></table></div></section>
+    <section class="card stack">${chip("flask-conical", "Try an issue")}<div><label for="tt" class="lb">Title</label><input type="text" class="field" id="tt" value="${esc(ui.trial.title)}"></div><div><label for="tb" class="lb">Description</label><textarea class="field" id="tb">${esc(ui.trial.body)}</textarea></div>
+      <div><label for="tl" class="lb">Labels</label><input type="text" class="field" id="tl" value="${esc(ui.trial.labels)}"></div><div id="tres" aria-live="polite">${tryTriage()}</div></section></div>`;
 }
 
 // ------------------------------------------------------------------ policy
 const words = k => ({max_failed_test_runs: "Failed test runs before it stops", max_denials: "Blocked actions before it stops", max_files_changed: "Files per change", max_diff_lines: "Lines per change", allowed_write_paths: "Paths it may write",
   protected_paths: "Paths it may only read", denied_paths: "Paths it may never open", allowed_commands: "Commands it may run", daily_budget: "Daily budget", run_estimate: "Estimate per run", run_hour: "Hour the budget resets", alert_channel: "Slack channel",
-  label: "Label that starts the agent", issue_prefix: "Ticket prefix", webhook_url: "Webhook address", rate_per_minute: "API calls per minute", digest_weekday: "Report day (0 is Monday)", digest_hour: "Report hour"}[k] || k.replace(/_/g, " "));
+  label: "Label that starts the agent", issue_prefix: "Ticket prefix", webhook_url: "Webhook address", rate_per_minute: "API calls per minute", digest_weekday: "Report day", digest_hour: "Report hour"}[k] || k.replace(/_/g, " "));
 const PRESETS = {ci: ["Let it change CI", {protected_paths: ["pyproject.toml", "requirements*.txt"], allowed_write_paths: ["src/**", "tests/**", "docs/**", ".github/**"]}], tight: ["Stop after 1 failed run", {max_failed_test_runs: 1}],
   loose: ["Allow 4 failed runs", {max_failed_test_runs: 4}], env: ["Let it read .env", {denied_paths: ["**/*.pem"]}], any: ["Allow any command", {allowed_commands: [".*"]}]};
 const VERDICT = {solved: "Solved", wrong_fix: "Wrong fix, caught", correct_handoff: "Right to hand over", missed: "Gave up"};
@@ -412,101 +439,127 @@ function simulate(p) {
 }
 const draft = () => ui.policy || (ui.policy = copy(policyNow().policy));
 const changed = () => { const now = policyNow().policy, d = draft(); return Object.fromEntries(Object.keys(d).filter(k => JSON.stringify(d[k]) !== JSON.stringify(now[k])).map(k => [k, d[k]])); };
+const VTONE = {solved: "good", correct_handoff: "good", wrong_fix: "bad", missed: "warn"};
+const turn = (a, b) => `<span class="row" style="gap:6px;flex-wrap:nowrap">${a}${icon("arrow-right")}${b}</span>`;
+const effect = (id, right, note) => `<li><span class="grow"><a class="t" href="#tickets/${id}">${id}</a>${note ? `<span class="sub">${esc(note)}</span>` : ""}</span>${right}</li>`;
 function policyResult() {
-  const no = Gate.floor(draft()), diff = changed(), keys = Object.keys(diff), lead = can("policy.apply");
-  if (no) return `<h2>Refused</h2><p class="err">${esc(no[0].toUpperCase() + no.slice(1))}.</p>`;
-  if (!keys.length) return `<h2>Version ${policyNow().version} is active</h2><p class="mid">Change a limit to see which tickets it affects.</p>`;
+  const no = Gate.floor(draft()), diff = changed(), keys = Object.keys(diff), lead = can("policy.apply"), verdict = v => badge(VERDICT[v] || v, VTONE[v]);
+  const card = (title, body) => `<section class="card flush"><div class="card-head">${chip("flask-conical", title)}</div>${body}</section>`;
+  const apply = (act, text) => `<div class="card-head" style="border-bottom:0">${`<button type="button" class="btn primary" data-act="${act}"${lead ? "" : " disabled"}>${text}</button>`}<button type="button" class="btn ghost" data-act="resetpolicy">Discard</button>${lead ? "" : `<p class="small muted">Only the tech lead applies a policy.</p>`}</div>`;
+  if (no) return `<section class="card" style="border-color:rgb(251 113 133/.4)"><div class="row" style="gap:12px;margin-bottom:10px">${tile("ban", "bad")}<h2>Refused</h2><button type="button" class="btn sm ghost end" data-act="resetpolicy">Discard</button></div><p class="err">${esc(up1(no))}.</p></section>`;
+  if (!keys.length) return `<section class="card hero"><span class="badge">Active</span><h2>Version ${policyNow().version}</h2><p>Change a limit to see which tickets it affects.</p></section>`;
   if (!CARD) {
     const w = ui.preview && ui.preview.whatif && JSON.stringify(ui.preview.changes) === JSON.stringify(diff) ? ui.preview.whatif : null;
-    return `<h2>What would change</h2>${w ? `<ul class="facts"><li><span>Right calls</span><span>${w.right_calls[0]} to ${w.right_calls[1]}</span></li><li><span>Cost</span><span>${money(w.cost[0], 3)} to ${money(w.cost[1], 3)}</span></li>
-      ${w.tickets.filter(t => t.before !== t.after).map(t => `<li><span>${t.issue}</span><span>${VERDICT[t.before] || t.before} to ${VERDICT[t.after] || t.after}</span></li>`).join("")}${w.triage.map(t => `<li><span>${t.issue}, triage</span><span>${DECISION[t.before]} to ${DECISION[t.after]}</span></li>`).join("")}</ul>
-      <button type="button" class="go" data-act="applytoken"${lead ? "" : " disabled"}>Apply as version ${V.policies.length + 1}</button>` : `<button type="button" class="go" data-act="preview"${can("policy.preview") ? "" : " disabled"}>Replay the sample sessions</button>`}`;
+    return card("What would change", w ? `<ul class="list"><li><span class="grow">Right calls</span>${turn(badge(w.right_calls[0]), badge(w.right_calls[1]))}</li><li><span class="grow">Cost</span>${turn(badge(money(w.cost[0], 3)), badge(money(w.cost[1], 3)))}</li>
+      ${w.tickets.filter(t => t.before !== t.after).map(t => effect(t.issue, turn(verdict(t.before), verdict(t.after)))).join("")}${w.triage.map(t => effect(t.issue, turn(decided(t.before), decided(t.after)), "Triage")).join("")}</ul>${apply("applytoken", `Apply as version ${V.policies.length + 1}`)}`
+      : `<div class="card-head" style="border-bottom:0"><button type="button" class="btn primary" data-act="preview"${can("policy.preview") ? "" : " disabled"}>${icon("play")}Replay the sample sessions</button><button type="button" class="btn ghost" data-act="resetpolicy">Discard</button></div>`);
   }
   const base = simulate(policyNow().policy), rows = simulate(draft()).map((x, n) => ({x, b: base[n]})).filter(({x, b}) => x.after !== b.after || x.note !== b.note);
   const routed = V.triage.map(t => ({t, now: Gate.triage(issueOf(t.issue), policyNow().policy, V.history, V.settings.run_estimate).decision, then: Gate.triage(issueOf(t.issue), draft(), V.history, V.settings.run_estimate).decision})).filter(r => r.now !== r.then);
-  return `<h2>What would change</h2>${rows.length || routed.length ? `<ul class="log">${rows.map(({x, b}) => `<li><a href="#tickets/${x.issue}"><b>${x.issue}</b></a> ${b.after ? VERDICT[b.after] : "Open"}${x.after && x.after !== b.after ? " to " + VERDICT[x.after].toLowerCase() : ""}${x.cost != null && b.cost != null && x.cost !== b.cost ? `, ${money(b.cost, 3)} to ${money(x.cost, 3)}` : ""}<small>${esc(x.note)}</small></li>`).join("")}
-      ${routed.map(r => `<li><a href="#tickets/${r.t.issue}"><b>${r.t.issue}</b></a> Triage: ${DECISION[r.now]} to ${DECISION[r.then]}</li>`).join("")}</ul>` : `<p>No sample session or ticket is affected.</p>`}
-    <div class="row" style="margin-top:12px"><button type="button" class="go" data-act="applypolicy"${lead ? "" : " disabled"}>Apply as version ${V.policies.length + 1}</button><button type="button" class="text" data-act="resetpolicy">Discard</button></div>${lead ? "" : `<p class="mid" style="margin-top:8px">Only the tech lead applies a policy.</p>`}`;
+  return card("What would change", (rows.length || routed.length ? `<ul class="list">${rows.map(({x, b}) => effect(x.issue, b.after && x.after && x.after !== b.after ? turn(verdict(b.after), verdict(x.after)) : b.after ? verdict(b.after) : badge("Open"), x.note + (x.cost != null && b.cost != null && x.cost !== b.cost ? `, ${money(b.cost, 3)} to ${money(x.cost, 3)}` : ""))).join("")}
+      ${routed.map(r => effect(r.t.issue, turn(decided(r.now), decided(r.then)), "Triage")).join("")}</ul>` : empty("circle-check", "No sample session or ticket is affected.")) + apply("applypolicy", `Apply as version ${V.policies.length + 1}`));
 }
 let policyArg = null;
 function policyView(arg) {
   if (arg !== policyArg) { policyArg = arg; if (PRESETS[arg]) ui.policy = Object.assign(copy(policyNow().policy), copy(PRESETS[arg][1])); }
   const d = draft();
-  const range = k => { const [lo, hi] = Gate.RANGES[k]; return `<div><label for="f-${k}" class="fld"><span>${words(k)}</span><b id="v-${k}">${d[k]}</b></label><input type="range" id="f-${k}" data-k="${k}" min="${lo}" max="${hi}" value="${d[k]}"></div>`; };
-  const list = k => `<div><label for="l-${k}">${words(k)}</label><textarea id="l-${k}" data-l="${k}" class="mono">${esc(d[k].join("\n"))}</textarea></div>`;
-  return `<div class="bar"><h1>Policy</h1><div class="presets">${Object.entries(PRESETS).map(([k, p]) => `<button type="button" data-act="preset" data-id="${k}">${esc(p[0])}</button>`).join("")}</div></div>
-    <div class="cols two"><section class="plate pad stack" aria-label="Limits">${["max_failed_test_runs", "max_denials", "max_files_changed", "max_diff_lines"].map(range).join("")}${["allowed_write_paths", "protected_paths", "denied_paths", "allowed_commands"].map(list).join("")}</section>
-    <div><section class="plate pad" id="labres" aria-live="polite">${policyResult()}</section><section class="plate pad stack">${actAs()}</section>
-      <section class="plate pad"><h2>Versions</h2><ul class="log">${V.policies.slice().reverse().map(v => `<li><b>Version ${v.version}</b>${v.status === "active" ? ", active" : ""}. ${esc(v.note || "")}<small>${esc(name(v.by))}, ${esc(v.at)}</small></li>`).join("")}</ul></section></div></div>`;
+  const range = k => { const [lo, hi] = Gate.RANGES[k]; return `<div><label for="f-${k}" class="fld"><span>${words(k)}</span><b class="badge accent num" id="v-${k}">${d[k]}</b></label><input type="range" id="f-${k}" data-k="${k}" min="${lo}" max="${hi}" value="${d[k]}"></div>`; };
+  const list = k => `<div><label for="l-${k}" class="lb">${words(k)}</label><textarea id="l-${k}" data-l="${k}" class="field mono" rows="${Math.max(3, d[k].length)}" spellcheck="false">${esc(d[k].join("\n"))}</textarea></div>`;
+  return `${head("Policy", "What the agent may do on its own")}<div class="seg" role="group" aria-label="Try a change" style="justify-self:start">${Object.entries(PRESETS).map(([k, p]) => `<button type="button" data-act="preset" data-id="${k}" aria-pressed="${JSON.stringify(changed()) === JSON.stringify(changedBy(p[1]))}">${esc(p[0])}</button>`).join("")}</div>
+    <div class="grid g-side split"><div class="stack wide"><section class="card stack" aria-label="Limits"><div>${chip("gauge", "Limits")}</div><div class="grid g2">${["max_failed_test_runs", "max_denials", "max_files_changed", "max_diff_lines"].map(range).join("")}</div></section>
+      <section class="card stack" aria-label="Access"><div>${chip("folder-lock", "Access")}</div><div class="grid g2">${["allowed_write_paths", "protected_paths", "denied_paths", "allowed_commands"].map(list).join("")}</div></section></div>
+    <div class="stack wide"><div id="labres" class="lead" aria-live="polite">${policyResult()}</div>
+      <section class="card"><div class="card-head">${chip("history", "Versions")}</div><ul class="log">${V.policies.slice().reverse().map(v => `<li><b>Version ${v.version}</b> ${v.status === "active" ? badge("Active", "good") : ""}<div class="muted">${esc(/ /.test(v.note || "") ? up1(v.note) : v.note)}</div><small>${esc(name(v.by))}, ${esc(v.at)}</small></li>`).join("")}</ul></section></div></div>`;
 }
+const changedBy = c => { const now = policyNow().policy; return Object.fromEntries(Object.keys(now).filter(k => c[k] !== undefined && JSON.stringify(c[k]) !== JSON.stringify(now[k])).map(k => [k, c[k]])); };
 
-// ------------------------------------------------------------------ report
+// ------------------------------------------------------------------ overview: the pipeline, the week, the scorecard
 const REPORT_TABS = [["report", "Week"], ["report/scorecard", "Scorecard"]];
+const LANES = [["Triage", "funnel"], ["Agent", "bot"], ["Review", "git-pull-request"], ["Queue", "layers"], ["Main", "git-merge"]];
+function laneOf(b) {  // where a ticket is now, and how far it got
+  const p = prOf(b.issue);
+  if (p) return p.status === "merged" ? 4 : queued(p) ? 3 : ["revising", "checking", "needs_rebase"].includes(p.status) ? 1 : 2;
+  return V.runs.some(r => r.issue === b.issue) ? 1 : 0;
+}
+function pipeline() {
+  const at = V.board.map(b => [b, laneOf(b), prOf(b.issue) ? 2 : 0]), reached = LANES.map((_, n) => at.filter(([, l, far]) => Math.max(l, far) >= n).length), top = Math.max(1, reached[0]);
+  const H = 118, half = n => Math.max(1.5, reached[n] / top * (H / 2 - 4)), w = 200;
+  let up = `M0 ${H / 2 - half(0)}`, down = "";
+  reached.forEach((_, n) => { const x = n * w, h = half(n); up += ` L${x + w * .62} ${H / 2 - h}`; if (n < 4) up += ` C${x + w * .85} ${H / 2 - h} ${x + w * .85} ${H / 2 - half(n + 1)} ${x + w * 1.08} ${H / 2 - half(n + 1)}`; else up += ` L${x + w} ${H / 2 - h}`; });
+  for (let n = 4; n >= 0; n--) { const x = n * w, h = half(n); down += n === 4 ? ` L${x + w} ${H / 2 + h}` : ""; down += ` L${n ? x + w * .08 : 0} ${H / 2 + h}`; if (n) down += ` C${x - w * .15} ${H / 2 + h} ${x - w * .15} ${H / 2 + half(n - 1)} ${x - w * .38} ${H / 2 + half(n - 1)}`; }
+  const tone = b => { const s = ticketStage(b); return (TONE.find(([r]) => r.test(s)) || [])[1]; };
+  return `<section class="card" aria-label="Pipeline"><div class="card-head">${chip("git-commit-horizontal", "From ticket to main")}</div><div class="flow">
+    ${LANES.map(([l, ic], n) => `<div class="st" style="grid-column:${n + 1}"><div class="label">${icon(ic)}${l}</div><div class="big">${reached[n]}</div></div><div class="here" style="grid-column:${n + 1}">${at.filter(([, x]) => x === n).map(([b]) => `<a class="tk ${{warn: "warn", bad: "bad", accent: "accent"}[tone(b)] || ""}" href="#${prOf(b.issue) && n > 1 && n < 4 ? "review" : "tickets"}/${b.issue}" title="${esc(b.title)}">${b.issue}</a>`).join("")}</div>`).join("")}
+    <svg viewBox="0 0 1000 ${H}" preserveAspectRatio="none" aria-hidden="true"><defs><linearGradient id="fl"><stop stop-color="#047857"/><stop offset="1" stop-color="#34d399"/></linearGradient></defs><path d="${up}${down}Z" fill="url(#fl)" opacity=".9"/></svg></div></section>`;
+}
+function costChart() {
+  const by = {}; V.runs.forEach(r => { by[r.day] = (by[r.day] || 0) + r.cost; });
+  const keys = Object.keys(by).sort(), days = [];
+  if (!keys.length) return empty("coins", "The agent has not run yet.");
+  const DAY = 86400000, last = Date.parse(keys[keys.length - 1] + "T00:00Z");  // the last eight days that had a run in them, empty days included
+  for (let t = Math.max(Date.parse(keys[0] + "T00:00Z"), last - 7 * DAY); t <= last; t += DAY) days.push(new Date(t).toISOString().slice(0, 10));
+  const budget = V.settings.daily_budget, top = Math.max(budget, ...days.map(k => by[k] || 0)) * 1.12 || 1, say = k => { const x = new Date(k + "T00:00Z"); return ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][x.getUTCDay()] + " " + x.getUTCDate(); };
+  return `<div class="chart" role="img" aria-label="Model cost by day: ${days.map(k => `${say(k)} ${money(by[k] || 0)}`).join(", ")}">${days.map(k => { const n = by[k] || 0; return `<div class="col"><div class="plot" style="--h:${n / top * 100}%"><i class="${n ? "" : "zero"}" style="height:${n / top * 100}%"></i>${n ? `<span class="tip">${money(n)}</span>` : ""}</div><span>${say(k).split(" ").map(x => `<span>${x}</span>`).join(" ")}</span></div>`; }).join("")}
+    <div class="limit" style="--at:${budget / top}"><span>Budget ${money(budget)}</span></div></div>`;
+}
+function nextUp() {  // the one thing to do now
+  const p = waiting().sort((a, b) => RANK(a) - RANK(b) || ((b.risk || {}).points || 0) - ((a.risk || {}).points || 0))[0], n = V.queue.length;
+  if (p) return `<section class="card hero lead"><span class="badge">${esc(says(p))}</span><h2>${esc(issueOf(p.issue).title)}</h2><p>${p.issue}</p>${p.risk ? `<div class="points"><b class="num">${p.risk.points}</b> ${esc(p.risk.level)} risk</div><ul>${p.risk.parts.slice(0, 3).map(x => `<li><span>${esc(x.what)}</span><span class="num">+${x.points}</span></li>`).join("")}</ul>` : ""}<a class="btn" href="#review/${p.issue}">Review${icon("arrow-right")}</a></section>`;
+  if (n) return `<section class="card hero lead"><span class="badge">${V.landing ? "Being tested" : "Queue"}</span><h2>${plural(n, "pull request")} ready to merge</h2><a class="btn" href="#queue">Open the queue${icon("arrow-right")}</a></section>`;
+  return `<section class="card hero lead"><span class="badge">main ${esc(V.main)}</span><h2>Nothing waits for you</h2><a class="btn" href="#tickets">All tickets${icon("arrow-right")}</a></section>`;
+}
+const WHYS = {triage: "Triage, before any run", tests: "Tests stayed red", acceptance: "Failed the hidden test", guardrail: "Blocked actions", rounds: "Out of review rounds"};
 function report(arg) {
-  const bar = `<div class="bar"><h1>${arg === "scorecard" ? "Scorecard" : "Week"}</h1>${CARD ? tabs(REPORT_TABS, arg === "scorecard" ? "report/scorecard" : "report") : ""}</div>`;
+  const tabs = CARD ? seg(REPORT_TABS, arg === "scorecard" ? "report/scorecard" : "report", "Pages in this section") : "";
   if (arg === "scorecard" && CARD) {
     const s = CARD.summary, e = CARD.triage_eval;
-    return `${bar}<section class="plate pad"><p><b>${s.right_calls} of ${s.tickets}</b> right calls, ${money(s.cost, 3)} at example prices. Triage: <b>${e.passed} of ${e.total}</b> held-back issues decided as expected.</p><div class="scroll" style="margin-top:12px"><table><thead><tr><th>Ticket</th><th>Result</th><th class="n narrow-hide">Test runs</th><th class="n narrow-hide">Blocked</th><th class="n">Cost</th></tr></thead><tbody>
-      ${CARD.runs.map(r => `<tr><td><a href="#tickets/${r.issue}"><b>${r.issue}</b></a> ${esc(issueOf(r.issue).title)}</td><td class="${r.right_call ? "" : "err"}">${VERDICT[r.verdict]}</td><td class="n narrow-hide">${r.test_runs}</td><td class="n narrow-hide">${r.denials || ""}</td><td class="n">${money(r.cost, 3)}</td></tr>`).join("")}</tbody></table></div></section>`;
+    return `${head("Scorecard", "", tabs)}<div class="grid g2"><section class="card row" style="gap:20px">${ring(s.right_calls / s.tickets, s.right_calls)}<div><h2>${s.right_calls} of ${s.tickets} right calls</h2><p class="muted">${money(s.cost, 3)} at example prices</p></div></section>
+      <section class="card row" style="gap:20px">${ring(e.passed / e.total, e.passed)}<div><h2>${e.passed} of ${e.total} triaged as expected</h2><p class="muted">Held-back issues</p></div></section></div>
+      <section class="card flush"><div class="card-head">${chip("list-checks", "Sample sessions")}</div><div class="scroll"><table><thead><tr><th>Ticket</th><th>Result</th><th class="r hide">Test runs</th><th class="r hide">Blocked</th><th class="r">Cost</th></tr></thead><tbody>
+      ${CARD.runs.map(r => `<tr><td><a class="t" href="#tickets/${r.issue}">${esc(issueOf(r.issue).title)}</a><span class="sub">${r.issue}</span></td><td>${badge(VERDICT[r.verdict], VTONE[r.verdict])}</td><td class="r hide">${r.test_runs}</td><td class="r hide">${r.denials || ""}</td><td class="r">${money(r.cost, 3)}</td></tr>`).join("")}</tbody></table></div></section>`;
   }
-  const d = V.digests[V.digests.length - 1];
-  if (!d) return `${bar}<section class="plate"><p class="empty">The first report is written on Monday at ${V.settings.digest_hour}:00.</p></section>`;
-  const days = [...new Set(V.runs.map(r => r.day))].map(x => V.runs.filter(r => r.day === x)), top = Math.max(V.settings.daily_budget, ...days.map(rs => rs.reduce((n, r) => n + r.cost, 0)));
-  const WHYS = {triage: "Triage, before any run", tests: "Tests stayed red", acceptance: "Failed the hidden test", guardrail: "Blocked actions", rounds: "Out of review rounds"};
-  return `${bar}<div class="cols two"><section class="plate pad"><h2>${esc(d.from)} to ${esc(d.to)}</h2><ul class="facts"><li><span>Merged</span><span>${d.merged.map(i => `<a href="#tickets/${i}">${i}</a>`).join(", ") || "none"}</span></li><li><span>Wrong fixes caught by hidden tests</span><span>${d.caught_by_eval.join(", ") || "none"}</span></li>
-      <li><span>Model cost</span><span>${money(d.spend)}</span></li><li><span>Cost per merged PR</span><span>${d.cost_per_merged ? money(d.cost_per_merged) : ""}</span></li><li><span>Saved by triage</span><span>${money(d.triage_saved)}</span></li>
-      <li><span>Waiting for the reporter</span><span>${d.waiting_for_reporter.join(", ") || "none"}</span></li></ul></section>
-    <section class="plate pad"><h2>Handed to a person</h2><ul class="facts">${Object.entries(d.handoffs).map(([k, n]) => `<li><span>${WHYS[k] || esc(k)}</span><span>${n}</span></li>`).join("")}</ul></section>
-    <section class="plate pad"><h2>Model cost by day</h2><table><tbody>${days.map(rs => { const n = rs.reduce((a, r) => a + r.cost, 0); return `<tr><td style="white-space:nowrap;width:1%">${esc(rs[0].at.split(" ").slice(0, 3).join(" "))}</td><td><span style="display:block;height:12px;margin-top:4px;background:var(--ink);width:${n / top * 100}%"></span></td><td class="n" style="width:1%">${money(n)}</td></tr>`; }).join("")}</tbody></table><p class="mid">Budget ${money(V.settings.daily_budget)} a day</p></section>
-    <section class="plate pad"><h2>Sent to ${esc(V.settings.alert_channel)}</h2><p>${esc(d.text)}</p></section></div>`;
+  const d = V.digests[V.digests.length - 1], n = waiting().length, people = V.board.filter(b => /^Needs a person|reporter/.test(ticketStage(b)));
+  const needs = people.map(b => { const h = V.handoffs.find(x => x.issue === b.issue && x.status === "open"), t = V.triage.find(x => x.issue === b.issue) || {}; return `<li>${tile(h ? "hand" : "message-square", "warn")}<span class="grow"><a class="t" href="#tickets/${b.issue}">${esc(b.title)}</a><span class="sub">${b.issue}, ${h ? esc((WHYS[h.kind] || h.kind).toLowerCase()) : "waiting for the reporter"}</span></span><a class="btn sm" href="#tickets/${b.issue}">${h ? "Take" : "Open"}<span class="sr"> ${b.issue}</span></a></li>`; });
+  const handed = d ? Object.entries(d.handoffs) : [], most = Math.max(1, ...handed.map(x => x[1]));
+  return `${head("Overview", `${n ? `${plural(n, "pull request")} ${n === 1 ? "needs" : "need"} you` : "No pull request waits"}${people.length ? `, ${plural(people.length, "ticket")} ${people.length === 1 ? "needs" : "need"} a person` : ""}`, tabs)}
+    <div class="grid g-side even">${pipeline()}${nextUp()}</div>
+    ${d ? `<div class="grid g4">${kpi("git-merge", "Merged in the week", d.merged.length, d.cost_per_merged ? badge(money(d.cost_per_merged) + " each", "good") : "")}${kpi("coins", "Model cost", money(d.spend), badge(plural(d.runs, "run")))}${kpi("shield-check", "Wrong fixes caught", d.caught_by_eval.length, d.caught_by_eval.length ? badge("Hidden test", "accent") : "")}${kpi("funnel", "Saved by triage", money(d.triage_saved), d.handoffs.triage ? badge(`${d.handoffs.triage} not run`) : "")}</div>` : ""}
+    <div class="grid g2"><section class="card"><div class="card-head" style="margin:0">${chip("coins", "Model cost by day")}</div>${costChart()}</section>
+      <section class="card flush"><div class="card-head">${chip("list-checks", "Needs a person")}<span class="small muted">${people.length || ""}</span></div>${needs.length ? `<ul class="list">${needs.join("")}</ul>` : empty("circle-check", "Every ticket is taken care of.")}</section></div>
+    ${d ? `<div class="grid g2"><section class="card"><div class="card-head">${chip("users", "Handed over")}<span class="small muted end">${esc(d.from.replace(/ \d\d:\d\d$/, ""))} to ${esc(d.to.replace(/ \d\d:\d\d$/, ""))}</span></div>${handed.length ? `<ul class="stack">${handed.map(([k, x]) => `<li><div class="fld" style="margin-bottom:6px"><span>${esc(WHYS[k] || k)}</span><span class="num">${x}</span></div><div class="bar"><i style="width:${x / most * 100}%"></i></div></li>`).join("")}</ul>` : `<p class="muted">Nothing was handed over.</p>`}</section>
+      <section class="card"><div class="card-head">${chip("bell", "Weekly report")}<span class="small muted end">${esc(V.settings.alert_channel)}</span></div><p class="well" style="white-space:pre-line;overflow-wrap:anywhere">${esc(d.text)}</p></section></div>` : ""}`;
 }
 
 // ------------------------------------------------------------------ settings
+const JOBS = {"agent.run": "Agent run", "webhook.send": "Webhook", notify: "Slack message", "pr.open": "Open the PR", "acceptance.run": "Hidden test", "pr.merge": "Merge", "pr.recheck": "Check on new main", "digest.weekly": "Weekly report", "queue.run": "Queue"};
+const PERMS = {"issue.queue": "Run a ticket again", "pr.approve": "Approve a PR", "pr.merge": "Queue and merge", "pr.review": "Comment and ask for changes", "handoff.take": "Take over a ticket", "budget.set": "Set the budget", "errors.manage": "Retry failed jobs", "settings.edit": "Change settings",
+  "worker.run": "Run the worker", "keys.manage": "Manage API keys", "policy.preview": "Preview a policy", "policy.apply": "Apply a policy", read: "Read everything"};
 const SETTINGS_TABS = [["settings", "General"], ["settings/jobs", "Jobs"], ["settings/access", "Access"], ["settings/audit", "Audit"], ["settings/setup", "Claude Code"]];
+const FIELDS = [["Budget", "coins", ["daily_budget", "run_estimate", "run_hour"]], ["Tickets", "ticket", ["label", "issue_prefix"]], ["Reports", "bell", ["alert_channel", "digest_weekday", "digest_hour"]], ["API", "plug", ["webhook_url", "rate_per_minute"]]];
 function settings(arg) {
-  const [page, ...rest] = (arg || "").split("/"), on = page ? "settings/" + page : "settings", bar = `<div class="bar"><h1>Settings</h1>${tabs(SETUP ? SETTINGS_TABS : SETTINGS_TABS.slice(0, 4), on)}</div>`;
-  if (page === "jobs") return `${bar}<div class="cols two"><section class="plate pad"><h2>Failed</h2>${V.dead.length ? `<ul class="log">${V.dead.map(j => `<li><b>${esc(j.kind)}</b> ${esc(j.what || "")}<small class="err">${esc(j.error)}</small>${DATA ? "" : `<div class="row"><button type="button" data-act="job" data-id="${j.id}" data-what="retry">Try again</button><button type="button" class="text" data-act="job" data-id="${j.id}" data-what="drop">Drop</button></div>`}</li>`).join("")}</ul>` : `<p class="mid">No failed jobs.</p>`}
-      ${V.recovered.length ? `<h2 style="margin-top:16px">Recovered</h2><ul class="log">${V.recovered.map(j => `<li><b>${esc(j.kind)}</b> ${esc(j.what || "")}, attempt ${j.attempts}<small>${esc(j.error)}</small></li>`).join("")}</ul>` : ""}</section>
-      <section class="plate pad"><table><thead><tr><th>Job</th><th class="n">Done</th><th class="n">Retried</th><th class="n">Waited</th></tr></thead><tbody>${V.kinds.map(k => `<tr><td class="mono">${esc(k.kind)}</td><td class="n">${k.done}</td><td class="n">${k.retried || ""}</td><td class="n">${k.waited || ""}</td></tr>`).join("")}</tbody></table></section></div>`;
-  if (page === "access") return `${bar}<section class="plate pad scroll" tabindex="0" role="group" aria-label="Permissions"><table><thead><tr><th>Permission</th>${V.roles.roles.map(r => `<th>${esc(r)}</th>`).join("")}</tr></thead><tbody>${Object.entries(V.roles.actions).map(([a, xs]) => `<tr><td class="mono">${esc(a)}</td>${xs.map(x => `<td>${x ? "Yes" : ""}</td>`).join("")}</tr>`).join("")}</tbody></table></section>
-    <div class="cols two" style="margin-top:12px"><section class="plate pad"><h2>API keys</h2><ul class="facts">${V.keys.map(k => `<li><span>${esc(k.label)}</span><span>${esc(name(k.user_id))}${k.revoked_at ? ", revoked" : ""}</span></li>`).join("")}</ul></section>
-    <section class="plate pad"><h2>Connections</h2><ul class="facts">${V.integrations.map(a => `<li><span>${esc(a.name)}</span><span>${a.mode === "mock" ? "Simulated" : "Live"}</span></li>`).join("")}</ul></section></div>`;
-  if (page === "audit") return `${bar}<section class="plate pad"><p class="${V.verify.ok ? "mid" : "err"}">${V.verify.ok ? "The chain is intact." : "The chain is broken at entry " + V.verify.broken_at + "."}</p><div class="scroll" tabindex="0" role="group" aria-label="Audit log"><table><thead><tr><th>When</th><th>Who</th><th>What</th><th>On</th><th>Hash</th></tr></thead><tbody>
-      ${V.audit.slice().reverse().slice(0, 120).map(e => `<tr><td style="white-space:nowrap">${esc(e.at)}</td><td>${esc(name(e.actor))}</td><td class="${e.action === "refused" ? "err" : ""}">${esc(e.action)}${e.detail && e.detail.why ? `<br><span class="mid">${esc(e.detail.why)}</span>` : ""}</td><td>${esc(e.target)}</td><td class="mono">${esc(e.hash)}</td></tr>`).join("")}</tbody></table></div></section>`;
+  const [page, ...rest] = (arg || "").split("/"), on = page ? "settings/" + page : "settings", top = head("Settings", "") + seg(SETUP ? SETTINGS_TABS : SETTINGS_TABS.slice(0, 4), on, "Pages in this section").replace('class="seg"', 'class="seg" style="justify-self:start"');
+  const act = (j, what, text, cls) => `<button type="button" class="btn sm ${cls}" data-act="job" data-id="${j.id}" data-what="${what}"${can("errors.manage") ? "" : " disabled"}>${text}</button>`;
+  if (page === "jobs") return `${top}<div class="grid g2"><section class="card flush"><div class="card-head">${chip("circle-alert", "Failed")}</div>${V.dead.length ? `<ul class="list">${V.dead.map(j => `<li>${tile("x", "bad")}<span class="grow"><b>${esc(JOBS[j.kind] || j.kind)}</b> ${esc(j.what || "")}<span class="sub err">${esc(j.error)}</span></span>${DATA ? "" : act(j, "retry", "Try again", "") + act(j, "drop", "Drop", "ghost")}</li>`).join("")}</ul>` : empty("circle-check", "No failed jobs.")}
+      ${V.recovered.length ? `<div class="card-head" style="border-top:1px solid var(--line)">${chip("rotate-ccw", "Recovered")}</div><ul class="list">${V.recovered.map(j => `<li>${tile("check", "good")}<span class="grow"><b>${esc(JOBS[j.kind] || j.kind)}</b> ${esc(j.what || "")}<span class="sub">${esc(j.error)}</span></span>${badge(`Attempt ${j.attempts}`)}</li>`).join("")}</ul>` : ""}</section>
+      <section class="card flush"><div class="card-head">${chip("list-checks", "Jobs")}</div><div class="scroll"><table><thead><tr><th>Job</th><th class="r">Done</th><th class="r">Retried</th><th class="r">Waited</th></tr></thead><tbody>${V.kinds.map(k => `<tr><td><b>${esc(JOBS[k.kind] || k.kind)}</b></td><td class="r">${k.done}</td><td class="r">${k.retried || ""}</td><td class="r">${k.waited || ""}</td></tr>`).join("")}</tbody></table></div></section></div>`;
+  if (page === "access") return `${top}<section class="card flush"><div class="card-head">${chip("shield-check", "Permissions")}</div><div class="scroll" tabindex="0" role="group" aria-label="Permissions"><table><thead><tr><th>Permission</th>${V.roles.roles.map(r => `<th style="text-align:center">${esc(r)}</th>`).join("")}</tr></thead><tbody>${Object.entries(V.roles.actions).map(([a, xs]) => `<tr><td style="white-space:nowrap">${esc(PERMS[a] || a)}</td>${xs.map(x => `<td><span class="tile ${x ? "good" : ""}" style="margin:auto;width:28px;height:28px${x ? "" : ";background:none;opacity:.5"}">${icon(x ? "check" : "minus")}<span class="sr">${x ? "Yes" : "No"}</span></span></td>`).join("")}</tr>`).join("")}</tbody></table></div></section>
+    <div class="grid g2"><section class="card"><div class="card-head">${chip("key-round", "API keys")}</div><ul class="facts">${V.keys.map(k => `<li>${avatar(k.user_id)}<span class="grow"><b>${esc(k.label)}</b><span class="sub">${esc(name(k.user_id))}</span></span>${k.revoked_at ? badge("Revoked", "bad") : badge("Active", "good")}</li>`).join("")}</ul></section>
+    <section class="card"><div class="card-head">${chip("plug", "Connections")}</div><ul class="facts">${V.integrations.map(a => `<li>${tile({GitHub: "git-pull-request", Claude: "bot", Slack: "message-square", Webhook: "send"}[a.name] || "plug")}<span class="grow"><b>${esc(a.name)}</b></span>${a.mode === "mock" ? badge("Simulated") : badge("Live", "good")}</li>`).join("")}</ul></section></div>`;
+  if (page === "audit") return `${top}<section class="card flush"><div class="card-head">${chip("scroll-text", "Audit log")}<span class="end">${V.verify.ok ? badge("Chain intact", "good", "check") : badge("Chain broken at entry " + V.verify.broken_at, "bad", "x")}</span></div><div class="scroll" tabindex="0" role="group" aria-label="Audit log"><table><thead><tr><th>What</th><th>On</th><th>Who</th><th>When</th><th class="hide">Hash</th></tr></thead><tbody>
+      ${V.audit.slice().reverse().slice(0, 120).map(e => `<tr><td><b class="${e.action === "refused" ? "err" : ""}">${esc(up1(e.action.replace(/[._]/g, " ").replace(/^pr\b/, "PR")))}</b>${e.detail && e.detail.why ? `<span class="sub">${esc(e.detail.why)}</span>` : ""}</td><td>${esc(e.target)}</td><td style="white-space:nowrap">${esc(name(e.actor))}</td><td class="muted" style="white-space:nowrap">${esc(e.at)}</td><td class="mono small muted hide">${esc(e.hash)}</td></tr>`).join("")}</tbody></table></div></section>`;
   if (page === "setup" && SETUP) {
     const files = Object.keys(SETUP), f = files.includes(rest.join("/")) ? rest.join("/") : files[0];
-    return `${bar}<div class="cols" style="grid-template-columns:minmax(0,1fr)"><section class="plate pad"><div class="row">${files.map(x => `<a class="mono" href="#settings/setup/${encodeURIComponent(x)}"${x === f ? ' aria-current="page" style="font-weight:700"' : ""}>${esc(x)}</a>`).join("")}</div></section><section class="plate pad"><pre>${esc(SETUP[f])}</pre></section></div>`;
+    return `${top}<div class="grid setup"><nav class="card flush" aria-label="Files"><div class="card-head">${chip("code-xml", "Files")}</div><div class="nav" style="padding:10px;display:grid;grid-auto-flow:row">${files.map(x => `<a style="flex-direction:row;padding:6px 12px;text-align:left;font-size:13px;overflow-wrap:anywhere" href="#settings/setup/${encodeURIComponent(x)}"${x === f ? ' aria-current="page"' : ""}>${esc(x)}</a>`).join("")}</div></nav><section class="card flush"><h2 class="file-head">${icon("file-code")}${esc(f)}</h2><pre class="code" style="padding:16px 20px">${esc(SETUP[f])}</pre></section></div>`;
   }
-  return `${bar}<div class="cols side"><section class="plate pad">${Object.entries(V.settings).map(([k, v]) => { const r = V.ranges[k], ok = can(k === "daily_budget" || k === "run_estimate" ? "budget.set" : "settings.edit");
-    return `<div class="set"><label for="s-${k}">${words(k)}</label><input type="${r[0] === "str" ? "text" : "number"}"${r[0] === "float" ? ' step="any"' : ""} id="s-${k}" data-s="${k}" value="${esc(v)}"${ok ? "" : " disabled"}></div>`; }).join("")}</section>
-    <section class="plate pad stack">${actAs()}${can("settings.edit") ? "" : `<p class="mid">${can("budget.set") ? `${esc(first(me))} can change the budget. The rest belongs to the admin.` : `${esc(first(me))} can't change settings.`}</p>`}</section></div>`;
+  const field = k => { const r = V.ranges[k], ok = can(k === "daily_budget" || k === "run_estimate" ? "budget.set" : "settings.edit");
+    if (k === "digest_weekday") return `<div class="set"><label for="s-${k}">${words(k)}</label><select class="field" id="s-${k}" data-s="${k}"${ok ? "" : " disabled"}>${["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"].map((d, n) => `<option value="${n}"${n === V.settings[k] ? " selected" : ""}>${d}</option>`).join("")}</select></div>`;
+    return `<div class="set"><label for="s-${k}">${words(k)}</label><input class="field" type="${r[0] === "str" ? "text" : "number"}"${r[0] === "float" ? ' step="any"' : ""} id="s-${k}" data-s="${k}" value="${esc(V.settings[k])}"${ok ? "" : " disabled"}></div>`; };
+  const known = FIELDS.flatMap(x => x[2]), more = Object.keys(V.settings).filter(k => !known.includes(k)), hint = can("settings.edit") ? "" : can("budget.set") ? `${first(me)} can change the budget. The rest belongs to the admin.` : `${first(me)} can't change settings.`;
+  return `${top}${hint ? `<p class="muted">${esc(hint)}</p>` : ""}<div class="grid g2">${FIELDS.concat(more.length ? [["Other", "settings", more]] : []).map(([t, ic, ks]) => `<section class="card"><div class="card-head" style="margin-bottom:8px">${chip(ic, t)}</div>${ks.map(field).join("")}</section>`).join("")}</div>`;
 }
-
-// ------------------------------------------------------------------ cables
-function cables() {
-  document.querySelectorAll("[data-cables]").forEach(box => {
-    const o = box.getBoundingClientRect(), mid = el => { const r = el.getBoundingClientRect(); return [r.left - o.left + r.width / 2, r.top - o.top + r.height / 2]; };
-    const out = [], plug = ([x, y], id) => `<circle cx="${x}" cy="${y}" r="6" fill="${cable(id)}"/>`;
-    const wire = (a, b, id, sag) => { const dx = Math.max(16, (b[0] - a[0]) * .45); out.push(`<path pathLength="1" stroke="${cable(id)}" d="M${a[0]} ${a[1]}C${a[0] + dx} ${a[1] + sag} ${b[0] - dx} ${b[1] + sag} ${b[0]} ${b[1]}"/>`, plug(a, id), plug(b, id)); };
-    if (box.dataset.cables !== "runs") {
-      const used = {}, rows = [...box.querySelectorAll("[data-from]")], total = {};
-      rows.forEach(r => { const s = stageOf(prOf(r.dataset.from)); total[s] = (total[s] || 0) + 1; });
-      rows.forEach(r => { const id = r.dataset.from, s = stageOf(prOf(id)), to = mid(box.querySelector(`[data-stage="${s}"]`)), n = used[s] = (used[s] || 0) + 1;
-        wire(mid(r), [to[0] + (n - (total[s] + 1) / 2) * 5, to[1]], id, 26); });
-    } else {
-      const seen = {};
-      box.querySelectorAll(".jack[data-row]").forEach(j => (seen[j.dataset.row] = seen[j.dataset.row] || []).push(j));
-      Object.entries(seen).forEach(([id, js]) => { js.sort((a, b) => a.dataset.col - b.dataset.col); js.slice(1).forEach((j, n) => wire(mid(js[n]), mid(j), id, 12)); if (js.length === 1) out.push(plug(mid(js[0]), id)); });
-    }
-    let svg = box.querySelector(":scope > .cables");
-    if (!svg) { svg = document.createElementNS("http://www.w3.org/2000/svg", "svg"); svg.setAttribute("class", "cables"); svg.setAttribute("aria-hidden", "true"); box.appendChild(svg); }
-    svg.innerHTML = out.join("");
-  });
-}
-addEventListener("resize", cables);
 
 // ------------------------------------------------------------------ routes
-const KEYS = [["review", "Review", review, () => V.prs.filter(p => p.status === "ready" || (p.status === "needs_changes" && p.ejected)).length], ["queue", "Queue", queueView, () => V.queue.length], ["tickets", "Tickets", tickets], ["policy", "Policy", policyView], ["report", "Report", report], ["settings", "Settings", settings]];
+const KEYS = [["report", "Overview", report, null, "layout-dashboard"], ["review", "Review", review, () => waiting().length, "git-pull-request"], ["queue", "Queue", queueView, () => V.queue.length, "layers"], ["tickets", "Tickets", tickets, null, "ticket"], ["policy", "Policy", policyView, null, "shield-check"], ["settings", "Settings", settings, null, "settings"]];
 const MOVED = {bay: a => a ? "tickets/" + a : "review", start: () => "review", run: a => "tickets/" + a, triage: () => "tickets/triage", lab: a => a ? "policy/" + a : "policy", week: () => "report", main: () => "queue", scorecard: () => "report/scorecard",
   setup: a => a ? "settings/setup/" + encodeURIComponent(a) : "settings/setup", admin: () => "settings"};
 let shown = null;
@@ -518,17 +571,16 @@ function route() {
 }
 function signin() {
   $("nav").innerHTML = "";
-  $("app").innerHTML = `<form class="plate pad stack sheet" data-form="key"><h1>Sign in</h1><div><label for="key">API key</label><input type="password" id="key" autocomplete="off" required></div><button type="submit" class="go">Open</button></form>`;
+  $("app").innerHTML = `<form class="card stack sheet" data-form="key"><span class="coin">${icon("key-round")}</span><h1>Sign in</h1><div><label for="key" class="lb">API key</label><input type="password" class="field" id="key" autocomplete="off" required></div><button type="submit" class="btn primary full">Open</button></form>`;
 }
 function render() {
-  $("src").textContent = DATA ? "Demo data" : "";
+  document.querySelectorAll(".src").forEach(x => { x.textContent = DATA ? "Demo data" : ""; });
   if (!V) return signin();
   const [k, arg] = route(), app = $("app"), el = document.activeElement, id = el && app.contains(el) ? el.id : "", key = el && el.dataset && el.dataset.act ? `[data-act="${el.dataset.act}"]` + ["file", "line", "side", "id", "round"].filter(x => el.dataset[x]).map(x => `[data-${x}="${CSS.escape(el.dataset[x])}"]`).join("") : "";
   const range = el && el.tagName === "TEXTAREA" ? [el.selectionStart, el.selectionEnd] : null, scroll = document.querySelector(".runs") && document.querySelector(".runs").scrollLeft;
-  $("nav").innerHTML = KEYS.map(([h, l, , n]) => { const c = n ? n() : 0; return `<a class="btn" href="#${h}"${h === k[0] ? ' aria-current="page"' : ""}>${l}${c ? ` <b>${c}</b>` : ""}</a>`; }).join("");
+  $("nav").innerHTML = KEYS.map(([h, l, , n, ic]) => { const c = n ? n() : 0; return `<a href="#${h}"${h === k[0] ? ' aria-current="page"' : ""}><span class="ico">${icon(ic)}</span>${l}${c ? `<span class="count">${c}</span>` : ""}</a>`; }).join("");
   app.innerHTML = k[2](arg);
-  document.title = (k[0] === "review" ? "" : k[1] + " · ") + "Patchbay";
-  cables();
+  document.title = (k[0] === "report" ? "" : k[1] + " · ") + "Patchbay";
   if (scroll && document.querySelector(".runs")) document.querySelector(".runs").scrollLeft = scroll;
   const here = k[0] + "/" + arg, back = (id && $(id)) || (key && app.querySelector(key));
   if (shown !== null && shown !== here) { window.scrollTo(0, 0); if (!back) app.focus({preventScroll: true}); }
@@ -543,6 +595,8 @@ const addDraft = d => { (ui.drafts[chosen] = ui.drafts[chosen] || []).push(d); }
 const swap = (id, by) => { const q = V.queue.slice(), n = q.indexOf(id); [q[n], q[n + by]] = [q[n + by], q[n]]; return q; };
 const reorder = (ids, text) => { const was = V.queue.slice(); return act("order", [ids], text, () => Live.order(was)); };
 const ACTS = {
+  signout: () => { clearTimeout(timer); sessionStorage.removeItem("patchbay-key"); V = null; toast(""); render(); },
+  group: d => { ui.group = d.id; render(); },
   compose: d => { const c = ui.compose; if (c && c.text && c.line === +d.line && c.file === d.file) return; compose(d.file, d.side, +d.line); },
   nocompose: () => { ui.compose = null; render(); },
   case: d => { addDraft({file: d.file, side: "new", line: +d.line, case: d.case, text: `Add a test that fails when this line reads: ${d.case}`}); render(); },
@@ -581,7 +635,7 @@ document.addEventListener("submit", e => {
     ui.compose = null;
     render();
   } else if (f === "take") act("take", [e.target.dataset.id, $("note").value.trim()], `${e.target.dataset.id} is yours`);
-  else if (f === "key") { sessionStorage.setItem("patchbay-key", $("key").value.trim()); sync().then(render, x => { toast(x.message, true); render(); }); }
+  else if (f === "key") { sessionStorage.setItem("patchbay-key", $("key").value.trim()); sync().then(() => { toast(""); render(); }, x => { toast(x.message, true); render(); }); }
 });
 document.addEventListener("input", e => {
   const t = e.target;
@@ -605,5 +659,5 @@ document.addEventListener("keydown", e => {
 });
 
 if (V) { V.landed = []; render(); }
-else if (sessionStorage.getItem("patchbay-key")) { $("app").innerHTML = `<p class="empty">Loading</p>`; sync().then(render, e => { toast(e.message, true); render(); }); }
+else if (sessionStorage.getItem("patchbay-key")) { $("app").innerHTML = `<section class="card">${empty("loader", "Loading")}</section>`; sync().then(render, e => { toast(e.message, true); render(); }); }
 else render();

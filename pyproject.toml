@@ -15,7 +15,7 @@ live = ["claude-agent-sdk"]
 packages = ["ticketpilot", "ticketpilot.platform"]
 
 [tool.setuptools.package-data]
-ticketpilot = ["web/*.js", "web/*.css"]
+ticketpilot = ["web/*.js", "web/*.css", "web/fonts/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

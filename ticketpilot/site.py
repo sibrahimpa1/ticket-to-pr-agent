@@ -1,4 +1,4 @@
-"""The page: one self-contained HTML file, inline CSS and JS, no CDNs.
+"""The page: one self-contained HTML file, inline CSS, JS and font, no CDNs.
 
 With data built in it is the static demo: the service's state on its demo Monday (service.demo_review), the
 offline scorecard, and real test results for everything a visitor can do (oracle.py). Without data the service
@@ -19,9 +19,11 @@ SETUP_FILES = ["CLAUDE.md", ".claude/settings.json", ".claude/hooks/guard.py",
 def page(data=None) -> str:
     """The page as one file. Without data it asks the service it was loaded from, with an API key."""
     text = json.dumps(data).replace("<", "\\u003c")  # no text in the data can end or open a script
-    script = "\nconst DATA = " + text + ";\n" + "\n".join((WEB / f).read_text() for f in ("gate.js", "review.js", "app.js"))
+    script = "\nconst DATA = " + text + ";\n" + "\n".join((WEB / f).read_text() for f in ("gate.js", "review.js", "icons.js", "app.js"))
     digest = base64.b64encode(hashlib.sha256(script.encode()).digest()).decode()
-    return (TEMPLATE.replace("/*__CSS__*/", (WEB / "style.css").read_text())
+    font = base64.b64encode((WEB / "fonts" / "geist.woff2").read_bytes()).decode()
+    css = FONT % font + (WEB / "style.css").read_text()
+    return (TEMPLATE.replace("/*__CSS__*/", css).replace("__MARK__", MARK)
             .replace("__CSP__", CSP % digest).replace("/*__SCRIPT__*/", script))
 
 
@@ -45,7 +47,9 @@ def build(card: dict, out: Path, root: Path = ROOT) -> Path:
     return out
 
 
-CSP = "default-src 'none'; script-src 'sha256-%s'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'"
+CSP = "default-src 'none'; script-src 'sha256-%s'; style-src 'unsafe-inline'; font-src data:; connect-src 'self'; base-uri 'none'; form-action 'none'"
+FONT = '@font-face { font-family: "Geist"; src: url(data:font/woff2;base64,%s) format("woff2"); font-weight: 100 900; font-display: swap; }\n'
+MARK = '<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="6" r="3"/><circle cx="19" cy="18" r="3"/><path d="M5 9v3a6 6 0 0 0 6 6h5"/><path d="M12 6h4a3 3 0 0 1 3 3v6"/></svg>'
 TEMPLATE = r"""<!doctype html>
 <html lang="en">
 <head>
@@ -59,12 +63,17 @@ TEMPLATE = r"""<!doctype html>
 </style>
 </head>
 <body>
-<header class="face">
-  <a class="mark" href="#review">Patchbay</a>
-  <nav id="nav" aria-label="Sections"></nav>
-  <p class="src"><span id="src"></span><a href="https://github.com/sibrahimpa1/ticket-to-pr-agent">GitHub</a></p>
-</header>
-<main id="app" tabindex="-1"></main>
+<div class="app">
+  <aside class="side">
+    <a class="logo" href="#report"><span class="coin">__MARK__</span>Patchbay</a>
+    <nav id="nav" class="nav" aria-label="Sections"></nav>
+    <p class="foot"><span class="src"></span><a href="https://github.com/sibrahimpa1/ticket-to-pr-agent">GitHub</a></p>
+  </aside>
+  <div>
+    <main id="app" class="main" tabindex="-1"></main>
+    <p class="foot below"><span class="src"></span><a href="https://github.com/sibrahimpa1/ticket-to-pr-agent">GitHub</a></p>
+  </div>
+</div>
 <div id="toast" role="status" aria-live="polite"></div>
 <script>/*__SCRIPT__*/</script>
 </body>

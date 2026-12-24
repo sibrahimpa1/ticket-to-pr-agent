@@ -6,7 +6,7 @@ code it writes, checks a reviewer can trust, review comments the agent has to an
 **[Live demo](https://sibrahimpa1.github.io/ticket-to-pr-agent/)**. An open-source MVP on sample data: a made-up `shipcalc` library, made-up issues and
 sample agent sessions written by hand. The diffs, test runs, checks and merges are real.
 
-![A pull request in review: the diff, an untested case on its line, who still has to approve and why](docs/screenshots/review.png)
+![The overview: from ticket to main, what waits for a person, and what the week cost](docs/screenshots/overview.png)
 
 ## What it does
 
@@ -21,7 +21,9 @@ sample agent sessions written by hand. The diffs, test runs, checks and merges a
 - **Decides before spending.** Triage in code sends work on protected files, or issues with no expected result, to a person before the model runs.
 - **Tests its own rules.** A policy change is replayed on the sample sessions before it goes live. Some limits can't be loosened by any version.
 
-![The queue: seven test runs find that SC-111 fails only together with SC-107](docs/screenshots/queue.png)
+![A pull request in review: the diff, an untested case on its line, who still has to approve and why](docs/screenshots/review.png)
+
+![The queue: a few test runs find that SC-111 fails only together with SC-107](docs/screenshots/queue.png)
 
 ## Run it
 
