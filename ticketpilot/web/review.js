@@ -23,7 +23,7 @@ var Review = (function () {
     return [line + shift, false];
   }
 
-  function settle(comments, between, alterations) {
+  function settle(comments, between, alterations, tested) {
     return comments.map(function (c) {
       c = Object.assign({}, c);
       if (c.status !== "sent" && c.status !== "untouched") return c;
@@ -33,6 +33,7 @@ var Review = (function () {
         var same = alterations.filter(function (m) { return m.file === c.file && m.before === c.quote.trim() && m.after === c["case"]; })[0];
         touched = same ? same.caught : to[0] === null;
       }
+      if (c.call) touched = (tested || []).indexOf(c.call) >= 0;
       c.status = touched ? "addressed" : "untouched";
       c.now = to[0];
       return c;

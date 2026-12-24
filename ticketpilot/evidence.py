@@ -4,6 +4,7 @@
 - Do the tests notice when the change is wrong? Each changed source line is altered in small ways (`>` to
   `>=`, `and` to `or`, a number by one, a raise removed) and the suite runs again. An alteration that stays
   green is a case nobody tests, and it is shown on the line.
+- What does a caller get now? The same calls run on main and on the change (behaviour.py).
 - What else depends on it? Functions that use a changed function or constant, directly or through others.
 
 The risk score adds these up with fixed weights, and each part of the sum is kept, so it can be argued with.
@@ -19,7 +20,7 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from . import diffs
+from . import behaviour, diffs
 from .policy import matches
 from .workspace import copy_repo, run_tests
 
@@ -218,9 +219,10 @@ def _measure(main, tree, diff, limit, workers):
     with ThreadPoolExecutor(max_workers=workers) as pool:
         killed = list(pool.map(alter, tried))
         proof = "none" if not tests else "passes" if in_copy(main, without)["passed"] else "fails"
-    return {"without_change": proof, "found": len(found),
+    around = reach(tree, main, changed)
+    return {"without_change": proof, "found": len(found), "behaviour": behaviour.compare(main, tree, diff, {*around["changed"], *around["used_by"]}),
             "alterations": [dict({x: m[x] for x in ("file", "line", "before", "after")}, caught=k) for m, k in zip(tried, killed)],
-            **reach(tree, main, changed)}
+            **around}
 
 
 def score(evidence: dict, diff: str, run: dict, max_lines: int, config: dict) -> dict:

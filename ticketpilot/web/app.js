@@ -89,7 +89,7 @@ const Demo = {
         return toast(`The demo has no sample session for another round on ${issue}. It goes to a person.`);
       }
       const n = copy(next.pr);
-      const settled = Review.settle(q.comments, n.since, n.evidence.alterations);
+      const settled = Review.settle(q.comments, n.since, n.evidence.alterations, n.evidence.behaviour ? n.evidence.behaviour.tested.concat(n.evidence.behaviour.equal) : []);
       Object.assign(q, n, {comments: settled, history: q.history, ejected: null, status: "ready", approvals: []});
       if (!V.runs.some(r => r.id === next.run.id)) V.runs.push(copy(next.run));
       V.handoffs = V.handoffs.filter(h => h.issue !== issue || h.status !== "open");
@@ -246,7 +246,7 @@ function anchorDrafts() {
     ui.drafts[id] = was.map(d => {
       if (d.run === p.run) return d;
       const f = p.hunks.find(x => x.path === d.file), hits = f ? f.hunks.flatMap(h => h.lines).filter(l => l.text === d.quote && l.kind !== (d.side === "new" ? "-" : "+")) : [];
-      return hits.length === 1 && !d.case ? Object.assign({}, d, {line: hits[0][d.side], run: p.run}) : null;
+      return hits.length === 1 && !d.case && !d.call ? Object.assign({}, d, {line: hits[0][d.side], run: p.run}) : null;
     }).filter(Boolean);
     const gone = was.length - ui.drafts[id].length;
     if (gone) toast(`${id} has a new version. ${plural(gone, "comment")} you had not sent ${gone === 1 ? "was" : "were"} on lines that changed.`, true);
@@ -324,8 +324,23 @@ function diffPane(p) {
       ${p.since.length ? `<div class="seg" role="group" aria-label="Which change to show" style="margin-top:14px"><button type="button" data-act="round" data-round="all" aria-pressed="${!since}">Whole change</button><button type="button" data-act="round" data-round="since" aria-pressed="${!!since}">Since the last round</button></div>` : ""}</div>
     ${e ? `<div class="card" style="border-color:rgb(251 113 133/.4)"><div class="card-head" style="margin-bottom:10px">${tile(e.kind === "clash" ? "zap" : "circle-alert", "bad")}<h2>${e.kind === "clash" ? `Fails together with <a href="#review/${e.with}">${e.with}</a>` : e.kind === "conflict" ? "Changes the same lines as a PR ahead of it" : "Fails on the current main"}</h2>
       ${canComment(p) && !since ? `<button type="button" class="btn sm end" data-act="clash">Comment with this failure</button>` : ""}</div>${e.failed.slice(0, 2).map(f => `<p class="mono" style="overflow-wrap:anywhere">${esc(f.test.split("::").pop())}: ${esc(f.why)}</p>`).join("")}</div>` : ""}
+    ${since ? "" : resultsCard(p, commentable)}
     ${files.map(f => { const ls = f.hunks.flatMap(h => h.lines), add = ls.filter(l => l.kind === "+").length, del = ls.filter(l => l.kind === "-").length; return `<div class="card flush"><h3 class="file-head">${icon(f.path.startsWith("tests/") ? "flask-conical" : "file-code")}<span>${esc(f.path)}</span><span class="end row">${add ? badge("+" + add, "good") : ""}${del ? badge("−" + del, "bad") : ""}</span></h3>
       <div class="code">${f.hunks.map((h, n) => (n ? `<div class="gap"></div>` : "") + h.lines.map(l => line(f, l)).join("")).join("")}</div></div>`; }).join("")}</section>`;
+}
+// The same calls on main and on the PR: what a caller gets now.
+function resultsCard(p, commentable) {
+  const b = p.evidence && p.evidence.behaviour, drafts = ui.drafts[p.issue] || [];
+  if (!b) return "";
+  const value = v => v === null ? `<span class="muted">not possible</span>` : `<code class="${/^raises /.test(v) ? "err" : ""}">${/^raises /.test(v) ? esc(v) : paint("x.py", v)}</code>`;
+  const asked = r => drafts.some(d => d.call === r.call) || p.comments.some(c => c.call === r.call && c.status !== "resolved");
+  const few = ui.results !== p.issue && b.rows.length > 5, shown = few ? b.rows.slice(0, 4) : b.rows;
+  const rest = [!few && b.changed > b.rows.length ? `${b.changed - b.rows.length} more changed` : "", b.same.length ? `${b.same.join(", ")} ${b.same.length === 1 ? "gives" : "give"} the same results` : ""].filter(Boolean).join(". ");
+  return `<section class="card flush" aria-label="Before and after"><div class="card-head">${chip("zap", "Before and after")}<span class="small muted">${plural(b.compared, "call")} on main and on this PR</span><span class="end">${!b.changed ? badge("Same results", "good", "check") : b.untested ? badge(`${b.untested} without a test`, "warn") : badge("All tested", "good", "check")}</span></div>
+    ${b.rows.length ? `<ul class="ba">${shown.map(r => `<li><code class="call">${paint("x.py", r.call)}</code><span class="was"><span class="sr">Before: </span>${value(r.before)}</span>${icon("arrow-right")}<span class="now"><span class="sr">After: </span>${value(r.after)}</span>
+      <span class="do">${r.tested ? badge("Tested", "good", "check") : asked(r) ? badge("Asked", "accent") : commentable && r.line ? `<button type="button" class="btn sm" data-act="call" data-id="${esc(r.call)}">Ask for a test</button>` : badge("No test", "warn")}</span></li>`).join("")}</ul>` : ""}
+    ${few ? `<p class="more"><button type="button" class="btn sm" data-act="results">Show ${b.rows.length - shown.length} more</button></p>` : ""}
+    ${rest ? `<p class="small muted more">${esc(rest)}.</p>` : ""}</section>`;
 }
 function actPane(p) {
   const drafts = ui.drafts[p.issue] || [], left = Review.missing(p.required || {count: 1, groups: []}, p.approvals, p.comments), mine = p.approvals.includes(me);
@@ -642,11 +657,14 @@ const ACTS = {
     const id = chosen, sent = ui.drafts[id];
     if (!sent || !sent.length) return;
     ui.drafts[id] = []; ui.compose = null; ui.round = "all";
-    const ok = await act("changes", [id, sent.map(({file, side, line, case: c, text, quote: q}) => Object.assign({file, side, line, text, case: c}, DATA ? {quote: q} : {}))], "");
+    const ok = await act("changes", [id, sent.map(({file, side, line, case: c, call, text, quote: q}) => Object.assign({file, side, line, text, case: c}, call ? {call} : {}, DATA ? {quote: q} : {}))], "");
     if (!ok) { ui.drafts[id] = sent.concat(ui.drafts[id] || []); if (V) anchorDrafts(); }  // not sent: nothing written is lost
     keepDrafts();
     render();
   },
+  results: () => { ui.results = chosen; render(); },
+  call: d => { const b = prOf(chosen).evidence.behaviour.rows.find(x => x.call === d.id);
+    addDraft({file: b.file, side: "new", line: b.line, case: null, call: b.call, text: `Add a test for ${b.call}. It ${b.before === null ? "is new and" : /^raises /.test(b.before) ? b.before.replace("raises", "raised") + " and" : "was " + b.before + " and"} now ${/^raises /.test(b.after) ? b.after : "gives " + b.after}.`}); render(); },
   approve: () => { const id = chosen; act("approve", [id], `Approved ${id}`, () => Live.withdraw(id)); },
   withdraw: () => { const id = chosen; act("withdraw", [id], `Approval of ${id} withdrawn`, () => Live.approve(id)); },
   resolve: d => act("resolve", [chosen, +d.id], "Comment resolved"),

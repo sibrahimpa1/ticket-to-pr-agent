@@ -112,6 +112,14 @@ def test_a_note_being_written_survives_a_refresh(world):
     assert "Split it &lt;first&gt;</textarea>" in html
 
 
+def test_a_changed_result_no_test_makes_can_be_sent_back(world):
+    html, sent = world("live", LIVE + """const h = t.go('#review/SC-111'), id = D.prs.find(x => x.issue === 'SC-111').evidence.behaviour.rows.find(r => !r.tested).call;
+      await t.click('call', {id}); await t.click('send'); return [h, sent];""")
+    assert "Before and after" in html and "Ask for a test" in html
+    c = sent[0][2]["comments"][0]
+    assert c["call"] in c["text"] and c["text"].startswith("Add a test for shipping_cost")
+
+
 def test_every_action_on_the_page_exists():
     js = (ROOT / "ticketpilot/web/app.js").read_text()
     acts = js.split("const ACTS = {", 1)[1].split("\n};", 1)[0]

@@ -269,6 +269,14 @@ details[open] summary { margin-bottom: 14px; }
 .fld { display: flex; justify-content: space-between; align-items: center; font-size: 13px; font-weight: 500; }
 .sheet { width: min(400px, 100%); margin: 12vh auto 0; gap: 18px; }
 
+/* before and after */
+.ba li { display: grid; grid-template-columns: minmax(0, 1fr) auto 16px minmax(96px, auto) 122px; gap: 12px; align-items: center; padding: 11px 24px; border-top: 1px solid var(--line); }
+.ba li:first-child { border-top: 0; }
+.ba code { font-size: 13px; overflow-wrap: anywhere; }
+.ba .was { text-align: right; opacity: .75; } .ba .now { font-weight: 600; } .ba .do { text-align: right; }
+.ba svg.i { width: 14px; height: 14px; color: var(--muted); } .ba .do svg.i { color: inherit; }
+.more { padding: 12px 24px 16px; border-top: 1px solid var(--line); }
+
 /* toast */
 #toast { position: fixed; left: 50%; bottom: 24px; translate: -50% 0; z-index: 30; width: max-content; max-width: calc(100vw - 32px); }
 #toast > div { background: #22302b; border: 1px solid var(--line2); border-radius: 14px; padding: 10px 10px 10px 16px; display: flex; gap: 12px; align-items: center; box-shadow: 0 20px 50px -20px #000; animation: up .18s ease-out; min-height: 48px; }
@@ -318,5 +326,7 @@ details[open] summary { margin-bottom: 14px; }
   .set { grid-template-columns: minmax(0, 1fr); gap: 6px; }
   .step { grid-template-columns: 34px minmax(0, 1fr); } .step > .badge { display: none; }
   #toast { bottom: 96px; }
+  .ba li { grid-template-columns: auto 16px minmax(0, 1fr) auto; padding: 12px 18px; gap: 8px 10px; } .ba .call { grid-column: 1 / -1; } .ba .was { text-align: left; }
+  .more { padding: 12px 18px 14px; }
 }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }

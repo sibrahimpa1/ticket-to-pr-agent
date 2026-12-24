@@ -112,10 +112,11 @@ def test_browser_review_and_queue_match_python(tmp_path):
             new.insert(rng.randint(0, len(new)), f"n{rng.random()}")
         between = diffs.make({"f": "\n".join(old) + "\n"}, {"f": "\n".join(new) + "\n"})
         line = rng.randint(1, len(old))
-        c = [{"file": "f", "side": rng.choice(["new", "new", "old"]), "line": line, "quote": old[line - 1], "case": rng.choice([None, None, "x"]), "status": rng.choice(["sent", "untouched", "resolved"])}]
+        c = [{"file": "f", "side": rng.choice(["new", "new", "old"]), "line": line, "quote": old[line - 1], "case": rng.choice([None, None, "x"]), "status": rng.choice(["sent", "untouched", "resolved"]), **rng.choice([{}, {}, {"call": "f(1)"}])}]
         alt = [{"file": "f", "line": 1, "before": old[line - 1], "after": "x", "caught": rng.random() < 0.5}] if rng.random() < 0.5 else []
-        cases["settle"].append([c, diffs.parse(between), alt])
-        want["settle"].append(review.settle(c, between, alt))
+        calls = rng.choice([[], ["f(1)"], ["f(2)"]])
+        cases["settle"].append([c, diffs.parse(between), alt, calls])
+        want["settle"].append(review.settle(c, between, alt, calls))
 
         order = rng.sample("abcdefg", rng.randint(0, 7))
         bad = [[x] for x in order if rng.random() < 0.12] + [list(p) for p in itertools.combinations(order, 2) if rng.random() < 0.1]

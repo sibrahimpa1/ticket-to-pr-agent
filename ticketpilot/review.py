@@ -2,7 +2,8 @@
 
 A comment goes back to the agent, and code decides afterwards what became of it. A comment on a line is
 addressed when that line changed. A comment about an untested case is addressed when the same alteration is
-now caught by a test. Anything else is `untouched` and blocks approval until a person resolves it.
+now caught by a test, one about an untested call when a test makes that call
+    or its result is the one on main again. Anything else is `untouched` and blocks approval until a person resolves it.
 
 `web/review.js` is the browser port; tests/test_parity.py keeps the two the same.
 """
@@ -70,7 +71,7 @@ def missing(need: dict, approvals: list, comments: list) -> list:
 
 
 # ------------------------------------------------------------------ comments
-def check_comments(comments, diff: str, alterations: list, secret_patterns: list) -> list:
+def check_comments(comments, diff: str, alterations: list, secret_patterns: list, results: list = ()) -> list:
     """Clean comments, each on a line the diff shows, or ValueError. The text goes to a model, so it is
     bounded and may not carry a credential."""
     if not isinstance(comments, list) or not 0 < len(comments) <= MAX_COMMENTS:
@@ -93,7 +94,11 @@ def check_comments(comments, diff: str, alterations: list, secret_patterns: list
             hit = [m for m in alterations if not m["caught"] and m["file"] == c["file"] and m["line"] == c["line"] and m["after"] == case]
             if not hit:
                 raise ValueError("that untested case is not on this line")
-        out.append({"file": c["file"], "side": side, "line": c["line"], "quote": shown[(c["file"], side, c["line"])], "case": case, "text": text.strip()})
+        call = c.get("call")
+        if call is not None and not any(r["call"] == call and not r["tested"] and (r["file"], r["line"]) == (c["file"], c["line"]) for r in results):
+            raise ValueError("that call is not one of the untested results of this change")
+        out.append({"file": c["file"], "side": side, "line": c["line"], "quote": shown[(c["file"], side, c["line"])], "case": case, "text": text.strip(),
+                    **({"call": call} if call is not None else {})})
     return out
 
 
@@ -114,7 +119,13 @@ def follow(line: int, hunks: list) -> tuple:
     return line + shift, False
 
 
-def settle(comments: list, between: str, alterations: list) -> list:
+def settled_calls(evidence) -> list:
+    """The calls nobody has to ask about any more: a test makes them, or they give the result main gives."""
+    b = (evidence or {}).get("behaviour") or {}
+    return b.get("tested", []) + b.get("equal", [])
+
+
+def settle(comments: list, between: str, alterations: list, tested: list = ()) -> list:
     """The comments after a new round. between: the diff from the earlier version of the files to this one."""
     hunks = {f["path"]: f["hunks"] for f in diffs.parse(between)}
     out = []
@@ -125,6 +136,8 @@ def settle(comments: list, between: str, alterations: list) -> list:
             if c.get("case"):
                 same = [m for m in alterations if m["file"] == c["file"] and m["before"] == c["quote"].strip() and m["after"] == c["case"]]
                 touched = same[0]["caught"] if same else now is None
+            if c.get("call"):
+                touched = c["call"] in tested
             c["status"] = "addressed" if touched else "untouched"
             c["now"] = now
         out.append(c)

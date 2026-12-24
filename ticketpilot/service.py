@@ -582,7 +582,8 @@ class Service:
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
         if pr["between"] or any(c["status"] == "sent" for c in pr["comments"]):
-            pr["comments"] = review.settle(pr["comments"], pr["between"], (pr["evidence"] or {}).get("alterations", []))
+            pr["comments"] = review.settle(pr["comments"], pr["between"], (pr["evidence"] or {}).get("alterations", []),
+                                           review.settled_calls(pr["evidence"]))
         pr["acceptance"] = {"passed": acc["passed"], "green": tests["passed"], "summary": acc["summary"], "tests": tests["summary"], "base": self.main_sha()}
         pr["verdict"] = verdict("draft_pr", self.issues[issue].get("expected", "solve"), acc["passed"])
         gh = self.adapters["GitHub"]
@@ -670,7 +671,8 @@ class Service:
             self._refuse(user, "pr.review", f"{issue} is {pr['status'].replace('_', ' ')}: wait until it has been checked")
         if self.landing(issue) or issue in self.busy("pr.merge"):
             self._refuse(user, "pr.review", f"{issue} is being merged")
-        clean = review.check_comments(comments, pr["diff"], (pr["evidence"] or {}).get("alterations", []), self.policy.secret_patterns)
+        clean = review.check_comments(comments, pr["diff"], (pr["evidence"] or {}).get("alterations", []), self.policy.secret_patterns,
+                                      ((pr["evidence"] or {}).get("behaviour") or {}).get("rows", []))
         used = len(pr["rounds"]) - 1
         with self.s.tx():
             first = max([c["id"] for c in pr["comments"]], default=0) + 1
@@ -685,7 +687,7 @@ class Service:
             if over:
                 self._handoff(issue, "rounds", f"{used} revision rounds did not settle the review", f"rounds:{pr['run']}")
             else:
-                sent = [{k: c[k] for k in ("file", "line", "quote", "case", "text")} for c in pr["comments"] if c["status"] in ("sent", "untouched")]
+                sent = [{k: c.get(k) for k in ("file", "line", "quote", "case", "call", "text")} for c in pr["comments"] if c["status"] in ("sent", "untouched")]
                 self.jobs.enqueue("agent.run", {"issue": issue, "mode": "revise", "round": used + 1, "by": user, "comments": sent}, key=f"run:{issue}:round:{used + 1}:{pr['run']}:{first}")
             self.github("review", f"{issue}:{pr['_version']}", issue, branch=pr["branch"], state="REQUEST_CHANGES", by=user, comments=len(clean))
         return pr

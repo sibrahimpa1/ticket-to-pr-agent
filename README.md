@@ -10,6 +10,8 @@ sample agent sessions written by hand. The diffs, test runs, checks and merges a
 
 ## What it does
 
+- **Shows what a caller gets now.** The calls the PR's tests make, and small variations of them, run on main and on the PR. The page lists each result that
+  changed, before and after, and whether a test covers it. One click asks the agent for the missing test.
 - **Shows what the tests miss.** Every changed line is altered in small ways and the tests run again. If they stay green, that case is untested,
   and the page says so on the line. One click asks the agent for the test.
 - **Sends comments back as a round.** Code decides what became of each comment: the line changed, or the untested case is now caught. A comment
@@ -21,7 +23,7 @@ sample agent sessions written by hand. The diffs, test runs, checks and merges a
 - **Decides before spending.** Triage in code sends work on protected files, or issues with no expected result, to a person before the model runs.
 - **Tests its own rules.** A policy change is replayed on the sample sessions before it goes live. Some limits can't be loosened by any version.
 
-![A pull request in review: the diff, an untested case on its line, who still has to approve and why](docs/screenshots/review.png)
+![A pull request in review: the results that changed, before and after, with the ones no test covers](docs/screenshots/review.png)
 
 ![The queue: a few test runs find that SC-111 fails only together with SC-107](docs/screenshots/queue.png)
 
@@ -58,6 +60,7 @@ Each arrow is a job in SQLite, run by a worker, with a lease, retries and a key 
 |---|---|
 | `policy.py`, `agent.py`, `workspace.py` | what the agent may read, write and run; when it must stop |
 | `sandbox.py`, `sandbox_boot.py` | how its code is run |
+| `behaviour.py` | the same calls on main and on the PR |
 | `evidence.py`, `review.py`, `mergequeue.py` | altered lines, risk, rounds, approvals, batches |
 | `triage.py`, `lab.py` | decisions before a run; policy previews |
 | `service.py`, `api.py`, `platform/` | jobs, store, roles, keys, audit log, webhooks |
@@ -88,7 +91,9 @@ Each arrow is a job in SQLite, run by a worker, with a lease, retries and a key 
 - The GitHub client and live agent runs inside the service are not written: both are simulated. Slack and outgoing webhooks have live clients.
 - `python -m ticketpilot live SC-101` runs one ticket through the Claude Agent SDK with your key. Its mapping is tested; a full live session is not part of CI.
 - The agent's replies in review rounds are sample sessions, so the demo answers one more round on two of the PRs.
-- Altering lines and tracing what depends on a change work for Python only.
+- Before and after covers public functions the PR's tests call with plain values (numbers, text, lists), at most 80 calls. An empty list is not a proof that
+  nothing changed.
+- Altering lines, comparing calls and tracing what depends on a change work for Python only.
 - Prices in `policy.json` are examples.
 
 MIT, see [LICENSE](LICENSE).

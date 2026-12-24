@@ -14,7 +14,7 @@ local development behind your own SSO proxy.
     POST /api/issues/{id}/run                    tech lead or developer: run the agent again
     POST /api/prs/{id}/approve                   tech lead or developer; If-Match; only a PR that passed its acceptance test
     DELETE /api/prs/{id}/approve                 take your own approval back
-    POST /api/prs/{id}/changes {comments}        tech lead or developer; [{file, line, side?, case?, text}] go to the agent as one round
+    POST /api/prs/{id}/changes {comments}        tech lead or developer; [{file, line, side?, case?, call?, text}] go to the agent as one round
     POST /api/prs/{id}/comments/{n}/resolve      tech lead or developer
     GET  /api/queue, POST /api/queue {issue}, PUT /api/queue {order}, POST /api/queue/run    changes: tech lead
     POST /api/prs/{id}/merge                     tech lead; If-Match; only a PR checked against the current main
