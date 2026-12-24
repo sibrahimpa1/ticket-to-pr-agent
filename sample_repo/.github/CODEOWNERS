@@ -1,0 +1,4 @@
+# Read from main, never from a pull request. The agent can't change this file.
+/src/shipcalc/rates.py    @kofi @dana
+/src/shipcalc/zones.py    @noor @dana
+/src/shipcalc/invoice.py  @dana @noor

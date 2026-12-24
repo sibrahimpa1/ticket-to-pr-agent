@@ -1,0 +1,55 @@
+{
+ "issue": "SC-112",
+ "model": "sample session, written by hand in the format live mode records",
+ "steps": [
+  {
+   "say": "Read the line total.",
+   "tool": "read",
+   "path": "src/shipcalc/invoice.py",
+   "usage": [
+    2000,
+    80
+   ]
+  },
+  {
+   "say": "Add the parameter with a default of no discount.",
+   "tool": "edit",
+   "path": "src/shipcalc/invoice.py",
+   "old": "def line_total(qty, unit_price, tax_rate):\n    return money(qty * unit_price * (1 + tax_rate))\n",
+   "new": "def line_total(qty, unit_price, tax_rate, discount=0.0):\n    \"\"\"discount is a fraction of the net price, taken before tax.\"\"\"\n    if discount < 0 or discount > 1:\n        raise ValueError(\"discount must be between 0 and 1\")\n    return money(qty * unit_price * (1 - discount) * (1 + tax_rate))\n",
+   "usage": [
+    2400,
+    130
+   ]
+  },
+  {
+   "say": "Test a discount, the default and both refusals.",
+   "tool": "write",
+   "path": "tests/test_discount.py",
+   "content": "import pytest\n\nfrom shipcalc.invoice import line_total\n\n\ndef test_ten_percent_off_before_tax():\n    assert line_total(2, 10.0, 0.2, discount=0.1) == 21.6\n\n\ndef test_no_discount_by_default():\n    assert line_total(2, 10.0, 0.2) == 24.0\n\n\n@pytest.mark.parametrize(\"discount\", [-0.1, 1.5])\ndef test_a_discount_outside_the_range_is_refused(discount):\n    with pytest.raises(ValueError):\n        line_total(1, 10.0, 0.2, discount=discount)\n",
+   "usage": [
+    2800,
+    260
+   ]
+  },
+  {
+   "say": "Run the suite.",
+   "tool": "bash",
+   "cmd": "pytest -q",
+   "usage": [
+    3100,
+    40
+   ]
+  },
+  {
+   "say": "Tests are green. Opening a draft PR for review.",
+   "tool": "open_pr",
+   "title": "SC-112: percentage discount on invoice lines",
+   "summary": "line_total() takes discount as a fraction, applied before tax. Values outside 0 to 1 raise ValueError.",
+   "usage": [
+    3500,
+    190
+   ]
+  }
+ ]
+}

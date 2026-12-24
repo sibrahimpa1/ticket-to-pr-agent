@@ -1,6 +1,6 @@
 {
  "issue": "SC-104",
- "model": "replay: scripted session in the live-mode format",
+ "model": "sample session, written by hand in the format live mode records",
  "steps": [
   {
    "say": "Find the Python version in CI.",

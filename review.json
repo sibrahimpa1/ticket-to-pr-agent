@@ -1,0 +1,8 @@
+{
+  "sensitive_paths": ["src/shipcalc/invoice.py"],
+  "medium": 25,
+  "high": 50,
+  "max_rounds": 2,
+  "max_mutants": 12,
+  "batch_size": 4
+}

@@ -1,0 +1,55 @@
+{
+ "issue": "SC-110",
+ "model": "sample session, written by hand in the format live mode records",
+ "steps": [
+  {
+   "say": "Find the list of EU countries.",
+   "tool": "read",
+   "path": "src/shipcalc/zones.py",
+   "usage": [
+    1900,
+    70
+   ]
+  },
+  {
+   "say": "Add the two codes in alphabetical order.",
+   "tool": "edit",
+   "path": "src/shipcalc/zones.py",
+   "old": "\"IT\", \"NL\"}",
+   "new": "\"IT\", \"NL\", \"PL\", \"PT\"}",
+   "usage": [
+    2300,
+    120
+   ]
+  },
+  {
+   "say": "Pin both countries, by zone and by price.",
+   "tool": "write",
+   "path": "tests/test_eu_countries.py",
+   "content": "from shipcalc.rates import shipping_cost\nfrom shipcalc.zones import zone_for\n\n\ndef test_poland_and_portugal_are_in_the_eu_zone():\n    assert zone_for(\"PL\") == \"eu\"\n    assert zone_for(\"PT\") == \"eu\"\n\n\ndef test_portugal_pays_the_eu_rate():\n    assert shipping_cost(1.0, \"PT\", 20.0) == 11.40\n",
+   "usage": [
+    2600,
+    190
+   ]
+  },
+  {
+   "say": "Run the suite.",
+   "tool": "bash",
+   "cmd": "pytest -q",
+   "usage": [
+    2900,
+    40
+   ]
+  },
+  {
+   "say": "Tests are green. Opening a draft PR for review.",
+   "tool": "open_pr",
+   "title": "SC-110: EU rates for Poland and Portugal",
+   "summary": "PL and PT join the EU zone. Nothing else changes.",
+   "usage": [
+    3300,
+    160
+   ]
+  }
+ ]
+}

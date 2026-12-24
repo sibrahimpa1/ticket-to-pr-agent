@@ -1,0 +1,36 @@
+{
+ "issue": "SC-112",
+ "model": "sample session, written by hand in the format live mode records",
+ "steps": [
+  {
+   "say": "Nothing tests a discount of exactly 100%. Add it next to the 10% case.",
+   "tool": "edit",
+   "path": "tests/test_discount.py",
+   "old": "def test_no_discount_by_default():\n",
+   "new": "def test_a_full_discount_is_allowed_and_free():\n    assert line_total(1, 10.0, 0.2, discount=1) == 0.0\n\n\ndef test_no_discount_by_default():\n",
+   "usage": [
+    3000,
+    150
+   ]
+  },
+  {
+   "say": "Run the suite.",
+   "tool": "bash",
+   "cmd": "pytest -q",
+   "usage": [
+    3200,
+    40
+   ]
+  },
+  {
+   "say": "Tests are green. Opening a draft PR for review.",
+   "tool": "open_pr",
+   "title": "SC-112: percentage discount on invoice lines",
+   "summary": "line_total() takes discount as a fraction, applied before tax. Values outside 0 to 1 raise ValueError; exactly 1 is allowed and the line is free.",
+   "usage": [
+    3600,
+    190
+   ]
+  }
+ ]
+}

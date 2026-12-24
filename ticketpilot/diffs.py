@@ -56,7 +56,7 @@ def parse(diff: str) -> list[dict]:
         old, new = rows[i][4:].rstrip("\n"), rows[i + 1][4:].rstrip("\n")
         old = None if old == "/dev/null" else old[2:]
         new = None if new == "/dev/null" else new[2:]
-        f = {"path": new or old, "old": old, "new": new, "hunks": []}
+        f = {"path": new or old, "old": old, "new": new, "hunks": [], "_from": i}
         i += 2
         while i < len(rows) and rows[i].startswith("@@ "):
             m = HUNK.match(rows[i])
@@ -80,6 +80,7 @@ def parse(diff: str) -> list[dict]:
             if on < 0 or nn < 0:
                 raise BadDiff("a hunk has more lines than its header says")
             f["hunks"].append(h)
+        f["_to"] = i
         files.append(f)
     return files
 
@@ -92,6 +93,12 @@ def stats(diff: str) -> tuple[int, int]:
 
 def paths(diff: str) -> list[str]:
     return [f["path"] for f in parse(diff)]
+
+
+def only(diff: str, keep) -> str:
+    """The part of a diff that touches files for which keep(path) is true."""
+    rows = split_lines(diff)
+    return "".join("".join(rows[f["_from"]:f["_to"]]) for f in parse(diff) if keep(f["path"]))
 
 
 def safe_path(root: Path, rel: str) -> Path:

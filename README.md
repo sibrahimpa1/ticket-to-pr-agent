@@ -127,6 +127,18 @@ The scorecard is one evaluation; a team's queue runs every day. The service runs
   - Runs are paged and searchable, with CSV exports of runs, PRs, hand-offs, triage and the audit log.
 - **Adapters.** GitHub, Claude, Slack and the webhook endpoint are interfaces with a mock. Slack and the webhook have live clients (`PATCHBAY_LIVE=1`). The GitHub client (push a branch, open and merge the PR) and live agent sessions inside the service are not written.
 
+### Review, risk and the merge queue
+
+- **Comments go back to the agent as a round.** `POST /api/prs/{id}/changes` takes comments on lines of the diff. After the round, code
+  decides what became of each one: the line changed, or the untested case is now caught by a test. A comment nothing touched blocks approval.
+  `review.json` limits the rounds; after the last one a person takes over.
+- **Evidence on every PR** (`ticketpilot/evidence.py`). Do the new tests fail without the change? Each changed line is altered in small ways
+  and the tests run again: an alteration that stays green is an untested case, shown on its line. And: what else uses the changed code?
+- **Risk decides who approves.** Fixed points from that evidence give low, medium or high. Every PR needs an owner from `CODEOWNERS`, as it is
+  on main; high risk needs a second person. A new diff drops the approvals.
+- **The merge queue tests PRs together** (`ticketpilot/mergequeue.py`). A red batch is tried twice, then split by binary search. The green part
+  lands, one PR is ejected, and the page of the PR says which other PR it clashes with.
+
 ### What protects the machine and the data
 
 - **Agent code runs in a sandbox** (`ticketpilot/sandbox.py`). Tests the agent wrote are untrusted code. They get an empty environment, no network,

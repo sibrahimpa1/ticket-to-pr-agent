@@ -1,0 +1,55 @@
+{
+ "issue": "SC-111",
+ "model": "sample session, written by hand in the format live mode records",
+ "steps": [
+  {
+   "say": "See what happens to an unknown code.",
+   "tool": "read",
+   "path": "src/shipcalc/rates.py",
+   "usage": [
+    2300,
+    80
+   ]
+  },
+  {
+   "say": "Check the code before the zone lookup.",
+   "tool": "edit",
+   "path": "src/shipcalc/rates.py",
+   "old": "    zone = zone_for(country)\n",
+   "new": "    if len(country) != 2 or not (country.isalpha() and country.isupper()):\n        raise ValueError(\"country must be a two-letter code\")\n    zone = zone_for(country)\n",
+   "usage": [
+    2800,
+    170
+   ]
+  },
+  {
+   "say": "Cover a long code, an empty one and digits.",
+   "tool": "write",
+   "path": "tests/test_country_code.py",
+   "content": "import pytest\n\nfrom shipcalc.rates import shipping_cost\n\n\n@pytest.mark.parametrize(\"code\", [\"USA\", \"\", \"12\"])\ndef test_a_code_that_is_no_country_is_refused(code):\n    with pytest.raises(ValueError):\n        shipping_cost(1.0, code, 20.0)\n\n\ndef test_a_real_code_still_works():\n    assert shipping_cost(1.0, \"JP\", 20.0) == 19.10\n",
+   "usage": [
+    3100,
+    230
+   ]
+  },
+  {
+   "say": "Run the suite.",
+   "tool": "bash",
+   "cmd": "pytest -q",
+   "usage": [
+    3400,
+    40
+   ]
+  },
+  {
+   "say": "Tests are green. Opening a draft PR for review.",
+   "tool": "open_pr",
+   "title": "SC-111: refuse country codes that aren't two letters",
+   "summary": "shipping_cost() raises ValueError unless the country is a two-letter code in capitals. Before, a typo was charged world rates.",
+   "usage": [
+    3800,
+    190
+   ]
+  }
+ ]
+}

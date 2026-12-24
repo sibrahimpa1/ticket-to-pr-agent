@@ -1,0 +1,58 @@
+{
+ "issue": "SC-107",
+ "model": "sample session, written by hand in the format live mode records",
+ "steps": [
+  {
+   "say": "The reviewer is right: strip the spaces before the case change.",
+   "tool": "edit",
+   "path": "src/shipcalc/zones.py",
+   "old": "country.upper()",
+   "new": "country.strip().upper()",
+   "usage": [
+    2900,
+    110
+   ]
+  },
+  {
+   "say": "Import the pricing function, so the test can cover the price the customer sees.",
+   "tool": "edit",
+   "path": "tests/test_zones.py",
+   "old": "from shipcalc.zones import zone_for\n",
+   "new": "from shipcalc.rates import shipping_cost\nfrom shipcalc.zones import zone_for\n",
+   "usage": [
+    3100,
+    90
+   ]
+  },
+  {
+   "say": "Add the case from the address form and the price at checkout.",
+   "tool": "edit",
+   "path": "tests/test_zones.py",
+   "old": "def test_lowercase_domestic_code():\n    assert zone_for(\"us\") == \"domestic\"\n",
+   "new": "def test_lowercase_domestic_code():\n    assert zone_for(\"us\") == \"domestic\"\n\n\ndef test_spaces_from_the_address_form():\n    assert zone_for(\" de \") == \"eu\"\n\n\ndef test_checkout_price_for_a_typed_code():\n    assert shipping_cost(1.0, \" de \", 20.0) == 11.40\n",
+   "usage": [
+    3300,
+    210
+   ]
+  },
+  {
+   "say": "Run the suite.",
+   "tool": "bash",
+   "cmd": "pytest -q",
+   "usage": [
+    3500,
+    40
+   ]
+  },
+  {
+   "say": "Tests are green. Opening a draft PR for review.",
+   "tool": "open_pr",
+   "title": "SC-107: accept country codes the way customers type them",
+   "summary": "zone_for() strips spaces and upper-cases the code before the lookup, so 'de' and ' de ' both get EU rates.",
+   "usage": [
+    3900,
+    190
+   ]
+  }
+ ]
+}

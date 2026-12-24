@@ -21,7 +21,6 @@ def draft_pr(issue: dict, step: dict, files: list, res) -> dict:
         "",
         "## Reviewer checklist",
         "- [ ] The change does what the issue asks, and nothing more",
-        "- [ ] The new tests would fail without the change",
         "- [ ] Edge cases from the issue text are covered",
         "",
         "Opened as a draft by the ticket agent. It cannot merge; a person reviews and merges.",

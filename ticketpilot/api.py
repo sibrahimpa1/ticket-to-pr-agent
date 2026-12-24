@@ -13,6 +13,10 @@ local development behind your own SSO proxy.
     GET  /api/prs, /api/prs/{id} (ETag), /api/handoffs, /api/rechecks, /api/merges, /api/budget, /api/digest
     POST /api/issues/{id}/run                    tech lead or developer: run the agent again
     POST /api/prs/{id}/approve                   tech lead or developer; If-Match; only a PR that passed its acceptance test
+    DELETE /api/prs/{id}/approve                 take your own approval back
+    POST /api/prs/{id}/changes {comments}        tech lead or developer; [{file, line, side?, case?, text}] go to the agent as one round
+    POST /api/prs/{id}/comments/{n}/resolve      tech lead or developer
+    GET  /api/queue, POST /api/queue {issue}, PUT /api/queue {order}, POST /api/queue/run    changes: tech lead
     POST /api/prs/{id}/merge                     tech lead; If-Match; only a PR checked against the current main
     POST /api/handoffs/{id}/take {note}          tech lead or developer; If-Match
     GET  /api/policy, POST /api/policy/preview {changes, note}, POST /api/policy/apply {token}, POST /api/policy/rollback {version}
@@ -221,6 +225,35 @@ def make_app(svc, secret=None, trust_x_user=False, demo=False):
     @app.post("/api/prs/{iid}/approve")
     def approve(iid: str, if_match: str = Header(default=""), authorization: str = A, x_user: str = X):
         return guard(svc.approve, user(authorization, x_user), iid, etag_version(if_match))
+
+    @app.delete("/api/prs/{iid}/approve")
+    def withdraw(iid: str, if_match: str = Header(default=""), authorization: str = A, x_user: str = X):
+        return guard(svc.withdraw, user(authorization, x_user), iid, etag_version(if_match))
+
+    @app.post("/api/prs/{iid}/changes", status_code=202)
+    def changes(iid: str, body: dict = Body(...), if_match: str = Header(default=""), authorization: str = A, x_user: str = X):
+        return guard(svc.request_changes, user(authorization, x_user), iid, body.get("comments"), etag_version(if_match))
+
+    @app.post("/api/prs/{iid}/comments/{cid}/resolve")
+    def resolve(iid: str, cid: str, if_match: str = Header(default=""), authorization: str = A, x_user: str = X):
+        return guard(svc.resolve_comment, user(authorization, x_user), iid, cid, etag_version(if_match))
+
+    @app.get("/api/queue")
+    def queue(authorization: str = A, x_user: str = X):
+        user(authorization, x_user)
+        return {"queue": svc.queue(), "running": svc.landing(), "batches": svc.s.list("batches", limit=50)}
+
+    @app.post("/api/queue", status_code=201)
+    def queue_add(body: dict = Body(...), if_match: str = Header(default=""), authorization: str = A, x_user: str = X):
+        return guard(svc.queue_add, user(authorization, x_user), str(body.get("issue", "")), etag_version(if_match))
+
+    @app.put("/api/queue")
+    def queue_order(body: dict = Body(...), authorization: str = A, x_user: str = X):
+        return guard(svc.queue_order, user(authorization, x_user), body.get("order"))
+
+    @app.post("/api/queue/run", status_code=202)
+    def queue_run(authorization: str = A, x_user: str = X):
+        return guard(svc.queue_run, user(authorization, x_user))
 
     @app.post("/api/prs/{iid}/merge", status_code=202)
     def merge(iid: str, if_match: str = Header(default=""), authorization: str = A, x_user: str = X):

@@ -1,6 +1,6 @@
 {
  "issue": "SC-105",
- "model": "replay: scripted session in the live-mode format",
+ "model": "sample session, written by hand in the format live mode records",
  "steps": [
   {
    "say": "Read money().",

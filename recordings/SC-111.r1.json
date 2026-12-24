@@ -1,0 +1,47 @@
+{
+ "issue": "SC-111",
+ "model": "sample session, written by hand in the format live mode records",
+ "steps": [
+  {
+   "say": "SC-107 accepts codes with spaces and in lower case, and this check refuses them. Check the letters, not the case.",
+   "tool": "edit",
+   "path": "src/shipcalc/rates.py",
+   "old": "    if len(country) != 2 or not (country.isalpha() and country.isupper()):\n",
+   "new": "    if len(country.strip()) != 2 or not country.strip().isalpha():\n",
+   "usage": [
+    3300,
+    170
+   ]
+  },
+  {
+   "say": "Pin what the two changes need from each other: a typed code is not an error.",
+   "tool": "edit",
+   "path": "tests/test_country_code.py",
+   "old": "def test_a_real_code_still_works():\n",
+   "new": "def test_a_typed_code_is_not_an_error():\n    assert shipping_cost(1.0, \" jp \", 20.0) == 19.10\n\n\ndef test_a_real_code_still_works():\n",
+   "usage": [
+    3500,
+    180
+   ]
+  },
+  {
+   "say": "Run the suite.",
+   "tool": "bash",
+   "cmd": "pytest -q",
+   "usage": [
+    3700,
+    40
+   ]
+  },
+  {
+   "say": "Tests are green. Opening a draft PR for review.",
+   "tool": "open_pr",
+   "title": "SC-111: refuse country codes that aren't two letters",
+   "summary": "shipping_cost() raises ValueError unless the country is two letters once spaces are removed. Upper and lower case both pass, so it works together with SC-107.",
+   "usage": [
+    4100,
+    200
+   ]
+  }
+ ]
+}

@@ -35,12 +35,16 @@ def acceptance_file(folder: Path, issue: str) -> Path:
     return Path(folder) / f"test_{issue.lower().replace('-', '')}.py"
 
 
-def run_acceptance(root: Path, src: Path) -> dict:
-    """Copy the hidden test into the tree and run it. Every test function in it must be reported as passed."""
+def copy_acceptance(root: Path, src: Path) -> int:
+    """Put one hidden test into the tree. Returns how many test functions it has."""
     (root / "acceptance").mkdir(exist_ok=True)
     shutil.copy(src, root / "acceptance" / src.name)
-    wanted = sum(isinstance(n, ast.FunctionDef) and n.name.startswith("test") for n in ast.parse(src.read_text()).body)
-    return run_tests(root, "acceptance", expect=max(1, wanted))
+    return sum(isinstance(n, ast.FunctionDef) and n.name.startswith("test") for n in ast.parse(src.read_text()).body)
+
+
+def run_acceptance(root: Path, src: Path) -> dict:
+    """Run one hidden test. Every test function in it must be reported as passed."""
+    return run_tests(root, "acceptance", expect=max(1, copy_acceptance(root, src)))
 
 
 def evaluate_issue(issue: dict, recording: Path, policy: Policy, repo: Path, acceptance_dir: Path) -> dict:
