@@ -36,16 +36,18 @@ def view(svc, me=None, limit=2000):
         return {"id": j["id"], "kind": j["kind"], "what": j["payload"].get("issue"), "attempts": j["attempts"], "error": error, "at": fmt(j["created_at"])}
     audit = svc.audit.entries(limit=limit)
     history = {}
+    prs = svc.s.list("prs")
+    late = {p["issue"] for p in [p for p in prs if p["_status"] == "merged"][-limit:]}  # every open one, and the newest of the merged
     for r in svc.s.list("runs", limit=limit):
         history.setdefault(r["issue"], []).append(_clean(r, "diff", "pr_text", "between"))
     return {
         "me": me, "users": USERS, "now": fmt(svc.s.clock()), "board": svc.board(), "roles": svc.roles.matrix(), "rules": svc.rules,
         "issues": [_clean(i) for i in svc.s.list("issues", limit=limit)], "triage": [_clean(t) for t in svc.s.list("triage", limit=limit)],
         "runs": sorted((r for rs in history.values() for r in rs), key=lambda r: (r["ts"], r["id"])),
-        "prs": sorted((pull(p) for p in svc.s.list("prs", limit=limit)), key=lambda p: p["issue"]),
+        "prs": sorted((pull(p) for p in prs if p["_status"] != "merged" or p["issue"] in late), key=lambda p: p["issue"]),
         "queue": [q["issue"] for q in svc.queue()], "landing": svc.landing(),
         "batches": sorted((_clean(b) for b in svc.s.list("batches", limit=limit)), key=lambda b: b["id"]),
-        "handoffs": sorted((dict(_clean(h), version=h["_version"]) for h in svc.s.list("handoffs", limit=limit)), key=lambda h: h["issue"]),
+        "handoffs": sorted((dict(_clean(h), version=h["_version"]) for h in svc.s.list("handoffs", limit=limit) if h["_status"] != "closed"), key=lambda h: h["issue"]),
         "rechecks": [_clean(r) for r in svc.s.list("rechecks", limit=limit)],
         "merges": [{k: v for k, v in m.items() if k != "diff" and not k.startswith("_")} for m in svc.merges],
         "policies": [_clean(v) for v in svc.policies()], "previews": sorted((_clean(p) for p in svc.s.list("previews")), key=lambda p: p["at"]),

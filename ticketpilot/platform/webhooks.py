@@ -43,5 +43,5 @@ def envelope(event, data, at):
 def verify_github(header, body, secret):
     """GitHub's scheme: sha256=<hex HMAC of the raw body>."""
     want = "sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
-    if not header or not hmac.compare_digest(want, header):
+    if not header or not hmac.compare_digest(want.encode(), header.encode("utf-8", "replace")):
         raise BadSignature("X-Hub-Signature-256 does not match")

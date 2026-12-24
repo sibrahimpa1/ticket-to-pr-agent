@@ -33,6 +33,8 @@ import sys
 import hashlib
 import json
 import logging
+import math
+import re
 import shutil
 import tempfile
 import threading
@@ -114,8 +116,10 @@ def check_setting(key, value):
             check_url(value.strip())
         if key in ("label", "issue_prefix", "alert_channel") and not value.strip():
             raise ValueError(f"{key} can't be empty")
+        if key == "issue_prefix" and not re.fullmatch(r"[A-Za-z][A-Za-z0-9]{0,15}", value.strip()):
+            raise ValueError("issue_prefix must be up to 16 letters and digits, a letter first")  # it goes into branch and file names
         return value.strip()
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or (kind is int and value != int(value)):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or (kind is int and value != int(value)):
         raise ValueError(f"{key} must be a {'whole number' if kind is int else 'number'} between {lo} and {hi}")
     value = kind(value)
     if not lo <= value <= hi:
@@ -175,6 +179,7 @@ class Service:
         for kind, fn in {"agent.run": self._run, "pr.open": self._open, "acceptance.run": self._acceptance, "pr.merge": self._merge,
                          "pr.recheck": self._recheck, "queue.run": self._queue, "digest.weekly": self._digest, "webhook.send": self._send_webhook}.items():
             self.jobs.handler(kind)(lambda p, j, fn=fn: fn(dict(p, _job=j["id"])))
+        self.jobs.handler("github.call")(lambda p, j: self.adapters["GitHub"].call(p["op"], **p["args"]))
         self.jobs.handler("notify")(lambda p, j: self.adapters["Slack"].call(
             "send", channel=self.s.setting("alert_channel"), text=p["text"]))
 
@@ -241,6 +246,17 @@ class Service:
     def notify(self, text, key):
         self.jobs.enqueue("notify", {"text": text}, key=key)
 
+    def github(self, op, key, ticket, **args):
+        """Tell GitHub what was decided here, as soon as that is saved. When GitHub is down the job tries again
+        later and the decision stands."""
+        job = self.jobs.enqueue("github.call", {"issue": ticket, "op": op, "args": args}, key=f"gh:{op}:{key}")
+        if not job["duplicate"]:
+            self.s.after(lambda: self.jobs.run_now(job["id"]))
+
+    def busy(self, *kinds):
+        """The issues with a job of these kinds under way."""
+        return {j["payload"]["issue"] for j in self.jobs.active(*kinds)}
+
     def main_sha(self):
         return tree_sha(self.main)
 
@@ -263,6 +279,10 @@ class Service:
     def github_event(self, event, payload, delivery):
         """A GitHub `issues` delivery: labeled starts intake, edited re-triages an issue that waits for
         information. The delivery id is recorded, so a redelivery is a no-op."""
+        with self.s.tx():  # all of it or nothing, so a delivery that failed can be sent again
+            return self._github_event(event, payload, delivery)
+
+    def _github_event(self, event, payload, delivery):
         if event != "issues" or not isinstance(payload, dict) or "issue" not in payload:
             return {"ignored": True, "why": "only issues events are handled"}
         if not delivery:
@@ -280,7 +300,9 @@ class Service:
         iid = f"{self.s.setting('issue_prefix')}-{number}"
         labels = sorted({str(lb.get("name") if isinstance(lb, dict) else lb)[:80] for lb in (gi.get("labels") or [])[:50]})
         # a GitHub login is not a Patchbay user, even when the names match
-        who = "github:" + str((payload.get("sender") or {}).get("login") or "unknown")[:60]
+        def part(name, field):
+            return payload[name].get(field) if isinstance(payload.get(name), dict) else None
+        who = "github:" + str(part("sender", "login") or "unknown")[:60]
         old = self.s.get("issues", iid)
         rec = dict(plain(old or {}), id=iid, title=title[:300],
                    body=body[:20000], labels=labels, number=number)
@@ -289,7 +311,7 @@ class Service:
         self.s.put("deliveries", delivery, {"event": event, "action": payload.get("action"), "issue": iid, "at": fmt(self.s.clock())})
         action = payload.get("action")
         if action == "labeled":
-            return self.issue_labelled(iid, (payload.get("label") or {}).get("name"), delivery, by=who)
+            return self.issue_labelled(iid, part("label", "name"), delivery, by=who)
         if action == "edited" and (old or {}).get("_status") == "needs_info":
             self.audit.record(who, "issue.edited", iid, {"delivery": delivery})
             return self._intake(iid, delivery, who)
@@ -305,6 +327,8 @@ class Service:
             log.info("webhook redelivered", extra={"ctx": {"issue": issue, "delivery": delivery}})
             return {"duplicate": True}
         self.audit.record(by, "issue.labelled", issue, {"label": label, "delivery": delivery}, USERS.get(by, {}).get("role"))
+        if self.pr(issue) or issue in self.busy("agent.run", "pr.open"):  # the label was taken off and put back
+            return {"ignored": True, "why": f"{issue} has a run or a pull request already"}
         return self._intake(issue, delivery, by)
 
     def history(self):
@@ -319,7 +343,6 @@ class Service:
         self.s.put("intake", delivery, {"issue": issue, "decision": t["decision"]})
         self.s.put("triage", issue, t, status=t["decision"])
         self.audit.record("triage", "issue.triaged", issue, {"decision": t["decision"], "rule": t["rule"], "estimate": t["estimate"]})
-        gh = self.adapters["GitHub"]
         rec = plain(i)
         if t["decision"] == "run":
             self.s.put("issues", issue, rec, status="queued")
@@ -327,12 +350,12 @@ class Service:
                                      key=f"run:{issue}:{delivery}")
         if t["decision"] == "clarify":
             self.s.put("issues", issue, rec, status="needs_info")
-            gh.call("comment", issue=issue, body=f"Before the agent picks this up: {t['needs']}")
-            gh.call("label", issue=issue, add="needs-info")
+            self.github("comment", delivery, issue, issue=issue, body=f"Before the agent picks this up: {t['needs']}")
+            self.github("label", delivery, issue, issue=issue, add="needs-info")
             self.emit("issue.needs_info", {"issue": issue, "question": t["needs"]}, ref=f"{issue}:{delivery}")
             return {"needs_info": True, "question": t["needs"]}
         self.s.put("issues", issue, rec, status="handed_off")
-        gh.call("comment", issue=issue, body=f"Not for the agent: {t['reason']}. Assigned to {USERS['dana']['name']}.")
+        self.github("comment", delivery, issue, issue=issue, body=f"Not for the agent: {t['reason']}. Assigned to {USERS['dana']['name']}.")
         self._handoff(issue, "triage", f"before any run: {t['reason']}", f"triage:{delivery}", rule=t["rule"], saved=t["estimate"])
         return {"handed_off": True, "rule": t["rule"], "saved": t["estimate"]}
 
@@ -341,8 +364,13 @@ class Service:
         self._require(user, "issue.queue")
         if issue not in self.issues:
             raise KeyError(issue)
-        return self.jobs.enqueue("agent.run", {"issue": issue, "mode": "new", "by": user},
-                                 key=f"run:{issue}:manual:{int(self.s.clock())}")
+        with self.s.tx():
+            pr, on = self.pr(issue), next((j for j in self.jobs.active("agent.run") if j["payload"]["issue"] == issue), None)
+            if on:  # a second click, or a colleague was faster
+                return {"id": on["id"], "status": on["status"], "duplicate": True}
+            if pr and pr["status"] != "needs_changes":
+                self._refuse(user, "issue.queue", f"{issue} is merged" if pr["status"] == "merged" else f"{issue} has an open pull request: send comments back instead")
+            return self.jobs.enqueue("agent.run", {"issue": issue, "mode": "new", "by": user}, key=f"run:{issue}:manual:{self.s.clock()}")
 
     # ---------------------------------------------------------------- jobs
     def _run(self, p):
@@ -429,12 +457,12 @@ class Service:
                 "events": row["events"], "estimate": p.get("estimate"), "labels": self.issues[issue].get("labels", [])}
 
     def _not_revised(self, p):
-        """The round could not run at all: the PR goes back to the reviewer with its comments still open."""
+        """The round or the redo could not run at all: the PR goes back to the reviewer with its comments still open."""
         pr = self.pr(p["issue"])
-        if p["mode"] != "revise" or not pr or pr["status"] != "revising":
+        if not pr or pr["status"] != {"revise": "revising", "rebase": "needs_rebase"}.get(p["mode"]):
             return
         pr["status"] = "needs_changes"
-        pr["history"].append({"at": fmt(self.s.clock()), "what": f"round {p['round'] + 1} could not run", "base": pr["base"]})
+        pr["history"].append({"at": fmt(self.s.clock()), "what": f"round {p['round'] + 1} could not run" if p["mode"] == "revise" else "the agent could not redo it on the new main", "base": pr["base"]})
         self._save_pr(pr)
 
     def _after_run(self, run):
@@ -447,6 +475,23 @@ class Service:
                 pr["history"].append({"at": fmt(self.s.clock()), "what": f"the agent stopped: {run['reason']}", "base": run["base"]})
                 self._save_pr(pr)
             self._handoff(run["issue"], run["reason_kind"], run["reason"], run["id"])
+
+    def _settled(self, issue):
+        """The PR is fine after all: nobody has to take the ticket over."""
+        h = self.s.get("handoffs", issue)
+        if h and h["_status"] == "open":
+            self.s.put("handoffs", issue, plain(h), status="closed")
+
+    def _redo(self, pr, why, main):
+        """The change no longer applies: the agent makes it again on the new main."""
+        issue = pr["issue"]
+        with self.s.tx():
+            pr["status"], pr["approved_by"], pr["approvals"] = "needs_rebase", None, []
+            pr["history"].append({"at": fmt(self.s.clock()), "what": f"no longer applies{why}: the agent redoes it on the new main", "base": main})
+            self._save_pr(pr)
+            self.github("label", f"{issue}:rebase:{main}", issue, branch=pr["branch"], add="needs-rebase")
+            self.audit.record("agent", "pr.conflict", issue, {"main": main})
+            self.jobs.enqueue("agent.run", {"issue": issue, "mode": "rebase", "by": "agent"}, key=f"run:{issue}:rebase:{main}:{pr['run']}")
 
     def _handoff(self, issue, kind, reason, ref, rule="", saved=0.0):
         h = self.s.get("handoffs", issue)
@@ -468,7 +513,7 @@ class Service:
             gh.call("update_pr", branch=branch(issue), base=run["base"])  # force-push the redone change to the same branch
             number = old["number"]
         else:
-            number = gh.call("open_pr", branch=branch(issue), title=run["pr_text"]["title"], draft=True).get("number") or int(issue[3:]) - 60
+            number = gh.call("open_pr", branch=branch(issue), title=run["pr_text"]["title"], draft=True).get("number") or int(issue.rsplit("-", 1)[1])
         revised, kept = run["mode"] == "revise", old if old and old["status"] != "merged" else None
         what = f"round {run['round'] + 1} from the agent" if revised else "redone on the new main" if old else "draft PR opened"
         pr = {"issue": issue, "number": number, "branch": branch(issue), "title": run["pr_text"]["title"], "body": run["pr_text"]["body"], "run": run["id"],
@@ -527,8 +572,9 @@ class Service:
         issue = p["issue"]
         pr = self.pr(issue)
         tmp = self._apply(pr["diff"])
-        if tmp is None:
-            raise Permanent("the PR no longer applies to main")
+        if tmp is None:  # main moved between the run and this check
+            self._redo(pr, "", self.main_sha())
+            return {"passed": False, "redo": True}
         try:
             tests, acc = self._test(tmp, issue)
             if tests["passed"]:
@@ -537,12 +583,13 @@ class Service:
             shutil.rmtree(tmp, ignore_errors=True)
         if pr["between"] or any(c["status"] == "sent" for c in pr["comments"]):
             pr["comments"] = review.settle(pr["comments"], pr["between"], (pr["evidence"] or {}).get("alterations", []))
-        pr["acceptance"] = {"passed": acc["passed"], "summary": acc["summary"], "tests": tests["summary"], "base": self.main_sha()}
+        pr["acceptance"] = {"passed": acc["passed"], "green": tests["passed"], "summary": acc["summary"], "tests": tests["summary"], "base": self.main_sha()}
         pr["verdict"] = verdict("draft_pr", self.issues[issue].get("expected", "solve"), acc["passed"])
         gh = self.adapters["GitHub"]
         if acc["passed"] and tests["passed"]:
             pr["status"] = "ready"
             gh.call("label", branch=pr["branch"], add="ready-for-review")
+            self._settled(issue)
             self.audit.record("eval", "acceptance.passed", issue, {"summary": acc["summary"]})
             self.emit("pr.ready", {"issue": issue, "pr": pr["number"], "branch": pr["branch"], "base": pr["acceptance"]["base"]}, ref=f"{issue}:{pr['run']}")
         else:
@@ -583,9 +630,10 @@ class Service:
         if not left:
             pr["approved_by"], pr["status"] = user, "approved"
         pr["history"].append({"at": fmt(self.s.clock()), "what": f"approved by {USERS[user]['name']}" + (f", still needs {', '.join(left)}" if left else ""), "base": pr["base"]})
-        self._save_pr(pr)
-        self.adapters["GitHub"].call("review", branch=pr["branch"], state="APPROVE", by=user)
-        self.audit.record(user, "pr.approved", issue, {"needs": left} if left else {}, USERS[user]["role"])
+        with self.s.tx():
+            self._save_pr(pr)
+            self.github("review", f"{issue}:{pr['_version']}", issue, branch=pr["branch"], state="APPROVE", by=user)
+            self.audit.record(user, "pr.approved", issue, {"needs": left} if left else {}, USERS[user]["role"])
         return pr
 
     def withdraw(self, user, issue, expect=None):
@@ -597,7 +645,7 @@ class Service:
         self._fresh(pr, expect)
         if user not in pr["approvals"] or pr["status"] not in ("ready", "approved"):
             self._refuse(user, "pr.approve", f"there is no approval of yours to withdraw on {issue}")
-        if self.landing(issue) or any(j["payload"]["issue"] == issue for j in self.jobs.list("queued") + self.jobs.list("running") if j["kind"] == "pr.merge"):
+        if self.landing(issue) or issue in self.busy("pr.merge"):
             self._refuse(user, "pr.approve", f"{issue} is already being merged")
         with self.s.tx():
             pr["approvals"] = [u for u in pr["approvals"] if u != user]
@@ -607,7 +655,7 @@ class Service:
             pr["history"].append({"at": fmt(self.s.clock()), "what": f"approval withdrawn by {USERS[user]['name']}", "base": pr["base"]})
             self._save_pr(pr)
             self.audit.record(user, "pr.approval_withdrawn", issue, {}, USERS[user]["role"])
-        self.adapters["GitHub"].call("review", branch=pr["branch"], state="DISMISS", by=user)
+            self.github("review", f"{issue}:{pr['_version']}", issue, branch=pr["branch"], state="DISMISS", by=user)
         return pr
 
     def request_changes(self, user, issue, comments, expect=None):
@@ -620,8 +668,8 @@ class Service:
         self._fresh(pr, expect)
         if pr["status"] not in ("ready", "approved", "needs_changes"):
             self._refuse(user, "pr.review", f"{issue} is {pr['status'].replace('_', ' ')}: wait until it has been checked")
-        if self.landing(issue):
-            self._refuse(user, "pr.review", f"{issue} is being tested in the merge queue")
+        if self.landing(issue) or issue in self.busy("pr.merge"):
+            self._refuse(user, "pr.review", f"{issue} is being merged")
         clean = review.check_comments(comments, pr["diff"], (pr["evidence"] or {}).get("alterations", []), self.policy.secret_patterns)
         used = len(pr["rounds"]) - 1
         with self.s.tx():
@@ -638,8 +686,8 @@ class Service:
                 self._handoff(issue, "rounds", f"{used} revision rounds did not settle the review", f"rounds:{pr['run']}")
             else:
                 sent = [{k: c[k] for k in ("file", "line", "quote", "case", "text")} for c in pr["comments"] if c["status"] in ("sent", "untouched")]
-                self.jobs.enqueue("agent.run", {"issue": issue, "mode": "revise", "round": used + 1, "by": user, "comments": sent}, key=f"run:{issue}:round:{used + 1}:{pr['run']}")
-        self.adapters["GitHub"].call("review", branch=pr["branch"], state="REQUEST_CHANGES", by=user, comments=len(clean))
+                self.jobs.enqueue("agent.run", {"issue": issue, "mode": "revise", "round": used + 1, "by": user, "comments": sent}, key=f"run:{issue}:round:{used + 1}:{pr['run']}:{first}")
+            self.github("review", f"{issue}:{pr['_version']}", issue, branch=pr["branch"], state="REQUEST_CHANGES", by=user, comments=len(clean))
         return pr
 
     def resolve_comment(self, user, issue, comment, expect=None):
@@ -649,7 +697,7 @@ class Service:
         if c is None:
             raise KeyError(comment)
         self._fresh(pr, expect)
-        if c["status"] == "sent":
+        if c["status"] == "sent" and pr["status"] in ("revising", "checking", "needs_rebase"):
             self._refuse(user, "pr.review", "the agent is still working on this comment")
         c["status"], c["resolved_by"] = "resolved", user
         self._save_pr(pr)
@@ -661,7 +709,7 @@ class Service:
         return sorted(self.s.list("queue"), key=lambda q: (q["pos"], q["issue"]))
 
     def landing(self, issue=None):
-        busy = [j for j in self.jobs.list("queued") + self.jobs.list("running") + self.jobs.list("retry") if j["kind"] == "queue.run"]
+        busy = self.jobs.active("queue.run")
         return bool(busy) and (issue is None or any(q["issue"] == issue for q in self.queue()))
 
     def queue_add(self, user, issue, expect=None):
@@ -700,7 +748,7 @@ class Service:
         self._require(user, "pr.merge")
         if not self.queue():
             raise ValueError("the queue is empty")
-        busy = sorted({j["payload"]["issue"] for j in self.jobs.list("queued") + self.jobs.list("running") if j["kind"] in ("pr.merge", "pr.recheck")})
+        busy = sorted(self.busy("pr.merge", "pr.recheck"))
         if busy:
             self._refuse(user, "pr.merge", f"{', '.join(busy)} is merging or being re-checked: wait for the new main")
         if self.landing():
@@ -776,14 +824,17 @@ class Service:
         self._fresh(pr, expect)
         if pr["status"] != "approved":
             self._refuse(user, "pr.merge", f"{issue} is {pr['status'].replace('_', ' ')}: it needs an approval first")
-        busy = [j["payload"]["issue"] for j in self.jobs.list("queued") + self.jobs.list("running") if j["kind"] in ("pr.merge", "pr.recheck")]
+        busy = self.busy("pr.merge", "pr.recheck")
         if self.landing():
             self._refuse(user, "pr.merge", "the merge queue is running")
         if busy:
-            self._refuse(user, "pr.merge", f"{', '.join(sorted(set(busy)))} is merging or being re-checked; {issue} waits for the new main")
-        if (pr.get("acceptance") or {}).get("base") != self.sync_main():
+            self._refuse(user, "pr.merge", f"{', '.join(sorted(busy))} is merging or being re-checked; {issue} waits for the new main")
+        main = self.sync_main()
+        if (pr.get("acceptance") or {}).get("base") != main:  # a merge of other files did not check this one again
+            self.jobs.enqueue("pr.recheck", {"issue": issue, "main": main, "after": self.merges[-1]["issue"]}, key=f"recheck:{issue}:{main}")
             self._refuse(user, "pr.merge", f"main has moved since {issue} was checked; wait for the re-check on the new main")
-        r = self.jobs.enqueue("pr.merge", {"issue": issue, "by": user}, key=f"merge:{issue}")
+        n = self.s.x("SELECT COUNT(*) FROM jobs WHERE kind='pr.merge'").fetchone()[0]  # a merge that gave up may be started again
+        r = self.jobs.enqueue("pr.merge", {"issue": issue, "by": user}, key=f"merge:{issue}:{n + 1}")
         self.audit.record(user, "pr.merge.queued", issue, {}, USERS[user]["role"])
         return r
 
@@ -796,6 +847,8 @@ class Service:
         pr = self.pr(issue)
         if pr["status"] == "merged":
             return next(m["to"] for m in self.merges if m["issue"] == issue)
+        if pr["status"] != "approved":  # it lost its approval while this job waited
+            raise Permanent(f"{issue} is {pr['status'].replace('_', ' ')}, not approved")
         with self._main_lock:
             before = self.sync_main()
             tree = self._apply(pr["diff"])
@@ -832,32 +885,38 @@ class Service:
             return {"issue": issue, "result": "merged"}
         if pr["status"] == "revising":  # the round starts on the current main and is checked there
             return {"issue": issue, "result": "in a round"}
+        if pr["status"] == "needs_rebase":  # two merges in a row: the redo already starts from the newest main
+            return {"issue": issue, "result": "being redone"}
         tmp = self._apply(pr["diff"])
-        entry = {"issue": issue, "after": p["after"], "main": p["main"], "at": fmt(self.s.clock())}
+        main = self.main_sha()  # the main it is tested on, which may be newer than the one that asked
+        entry = {"issue": issue, "after": p["after"], "main": main, "at": fmt(self.s.clock())}
         if tmp is None:
-            pr["status"] = "needs_rebase"
-            pr["approved_by"], pr["approvals"] = None, []
-            pr["history"].append({"at": entry["at"], "what": f"no longer applies after {p['after']}: the agent redoes it on the new main", "base": p["main"]})
-            self._save_pr(pr)
-            self.adapters["GitHub"].call("label", branch=pr["branch"], add="needs-rebase")
-            self.audit.record("agent", "pr.conflict", issue, {"after": p["after"], "main": p["main"]})
-            self.jobs.enqueue("agent.run", {"issue": issue, "mode": "rebase", "by": "agent"}, key=f"run:{issue}:rebase:{p['main']}")
+            self._redo(pr, f" after {p['after']}", main)
             entry["result"] = "conflict"
         else:
+            old = pr["acceptance"] or {}
+            stopped = pr["status"] == "needs_changes" and (pr["ejected"] or not old.get("passed") or not old.get("green", True)) \
+                and not any(c["status"] in ("sent", "untouched") for c in pr["comments"])
             try:
                 tests, acc = self._test(tmp, issue)
+                ok = tests["passed"] and acc["passed"]
+                if ok and stopped:
+                    self._weigh(pr, tmp)
             finally:
                 shutil.rmtree(tmp, ignore_errors=True)
-            ok = tests["passed"] and acc["passed"]
-            pr["acceptance"] = {"passed": acc["passed"], "summary": acc["summary"], "tests": tests["summary"], "base": p["main"]}
+            pr["acceptance"] = {"passed": acc["passed"], "green": tests["passed"], "summary": acc["summary"], "tests": tests["summary"], "base": main}
             if not ok:
                 pr["status"], pr["approved_by"], pr["approvals"] = "needs_changes", None, []
-                self._handoff(issue, "acceptance", f"breaks on the new main after {p['after']}", f"recheck:{p['main']}")
-            pr["history"].append({"at": entry["at"], "what": f"re-checked on the new main after {p['after']}: " + ("applies, tests and acceptance pass" if ok else "fails"), "base": p["main"]})
+                self.s.x("DELETE FROM records WHERE collection='queue' AND id=?", (issue,))
+                self._handoff(issue, "acceptance", f"breaks on the new main after {p['after']}", f"recheck:{main}")
+            elif stopped:  # what held it up is gone with the new main
+                pr["status"], pr["ejected"] = "ready", None
+                self._settled(issue)
+            pr["history"].append({"at": entry["at"], "what": f"re-checked on the new main after {p['after']}: " + ("applies, tests and acceptance pass" if ok else "fails"), "base": main})
             self._save_pr(pr)
-            self.audit.record("eval", "pr.rechecked", issue, {"after": p["after"], "main": p["main"], "ok": ok})
+            self.audit.record("eval", "pr.rechecked", issue, {"after": p["after"], "main": main, "ok": ok})
             entry["result"] = "ok" if ok else "fails"
-        self.s.put("rechecks", f"{issue}:{p['main']}", entry)
+        self.s.put("rechecks", f"{issue}:{main}", entry)
         return entry
 
     # ---------------------------------------------------------------- hand-offs, settings, errors
@@ -884,7 +943,17 @@ class Service:
 
     def error_action(self, user, job_id, action):
         self._require(user, "errors.manage")
-        return (self.jobs.retry if action == "retry" else self.jobs.drop)(job_id, actor=user)
+        if action == "retry":
+            return self.jobs.retry(job_id, actor=user)
+        with self.s.tx():
+            self.jobs.drop(job_id, actor=user)
+            job = self.jobs.get(job_id)
+            pr = self.pr(job["payload"].get("issue"))
+            if job["kind"] in ("agent.run", "pr.open", "acceptance.run") and pr and pr["status"] in ("revising", "checking", "needs_rebase") \
+                    and pr["issue"] not in self.busy("agent.run", "pr.open", "acceptance.run"):  # nothing else will move it on
+                pr["status"] = "needs_changes"
+                pr["history"].append({"at": fmt(self.s.clock()), "what": f"job dropped by {USERS[user]['name']}", "base": pr["base"]})
+                self._save_pr(pr)
 
     # ---------------------------------------------------------------- outgoing webhooks
     def emit(self, event, data, ref):
@@ -977,13 +1046,17 @@ class Service:
 
     # ---------------------------------------------------------------- schedule and digest
     def tick(self):
-        """Called by the worker every few seconds: queue the weekly digest when it is due."""
+        """Called by the worker every few seconds: queue the weekly digest when it is due. If the worker was down
+        at that hour it goes out late, about the same seven days."""
         now = self.s.clock()
         t = time.gmtime(now)
-        if t.tm_wday == int(self.s.setting("digest_weekday")) and t.tm_hour >= int(self.s.setting("digest_hour")):
-            prev = now - 7 * 86400
-            return self.jobs.enqueue("digest.weekly", {"week": week(prev), "until": now}, key=f"digest:{week(prev)}")
-        return None
+        due = calendar.timegm((t.tm_year, t.tm_mon, t.tm_mday, int(self.s.setting("digest_hour")), 0, 0)) - (t.tm_wday - int(self.s.setting("digest_weekday"))) % 7 * 86400
+        if due > now:
+            due -= 7 * 86400
+        if self.s.x("SELECT MIN(applied_at) FROM schema_migrations").fetchone()[0] >= due:
+            return None  # the service is younger than the week it would report on
+        prev = week(due - 7 * 86400)
+        return self.jobs.enqueue("digest.weekly", {"week": prev, "until": due}, key=f"digest:{prev}")
 
     def digest(self, until, days=7):
         """The week in numbers, from the database: what merged, what the eval caught, why tickets went to
@@ -1059,9 +1132,11 @@ class Service:
     def board(self):
         prs = {p["issue"]: p for p in self.s.list("prs")}
         hand = {h["issue"]: h for h in self.s.list("handoffs")}
-        rows = []
+        rows, by = [], {}
+        for r in self.s.list("runs"):
+            by.setdefault(r["issue"], []).append(r)
         for iid, i in self.issues.items():
-            runs = [r for r in self.s.list("runs") if r["issue"] == iid]
+            runs = by.get(iid, [])
             pr, h = prs.get(iid), hand.get(iid)
             tri = self.s.get("triage", iid)
             state = pr["_status"] if pr else ("handoff_" + h["_status"] if h else (i["_status"] if i["_status"] in ("needs_info", "open") and not runs else ("queued" if not runs else "running")))

@@ -58,6 +58,11 @@ class Jobs:
             q, a = q + " WHERE status=?", [status]
         return [self._row(r) for r in self.s.x(q + " ORDER BY id DESC LIMIT ?", a + [limit]).fetchall()]
 
+    def active(self, *kinds):
+        """Every job of these kinds that is waiting, running or due for another try."""
+        marks = ",".join("?" * len(kinds))
+        return [self._row(r) for r in self.s.x(f"SELECT * FROM jobs WHERE status IN ('queued','running','retry') AND kind IN ({marks}) ORDER BY id", kinds).fetchall()]
+
     def counts(self):
         return {r[0]: r[1] for r in self.s.x("SELECT status, COUNT(*) FROM jobs GROUP BY status")}
 
@@ -75,10 +80,11 @@ class Jobs:
                     self.audit.record("system", "job.dead", f"job:{r['id']}", {"kind": r["kind"], "error": "the worker stopped during this job"})
         return len(lost)
 
-    def _claim(self):
+    def _claim(self, job_id=None):
         now = self.s.clock()
+        only, args = ("AND id=?", (now, job_id)) if job_id else ("", (now,))
         with self.s.tx():
-            r = self.s.x("SELECT * FROM jobs WHERE status IN ('queued','retry') AND run_after<=? ORDER BY run_after, id LIMIT 1", (now,)).fetchone()
+            r = self.s.x(f"SELECT * FROM jobs WHERE status IN ('queued','retry') AND run_after<=? {only} ORDER BY run_after, id LIMIT 1", args).fetchone()
             if not r:
                 return None
             claim = uuid.uuid4().hex
@@ -99,6 +105,11 @@ class Jobs:
                 break
             done.append(self._run(job))
         return done
+
+    def run_now(self, job_id):
+        """Run this one job without waiting for the worker. If it fails, the worker takes it from there."""
+        job = self._claim(job_id)
+        return self._run(job) if job else None
 
     def _renew(self, job, finished):
         while not finished.wait(self.LEASE / 3):

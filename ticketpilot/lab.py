@@ -6,7 +6,7 @@ acceptance tests. The result per ticket says which verdicts flip, what the cost 
 triage would route an issue differently. Code decides all of it; nothing is estimated.
 
 The floor (things a policy change may never do):
-- stop denying `.env` files or private keys;
+- stop denying `.env` files or private keys, or stop catching a credential on a write;
 - allow a command other than pytest, or allow shell chaining through a looser pattern;
 - make every path writable;
 - raise a limit beyond its range (for example more than 6 failed test runs or 1000 changed lines).
@@ -26,7 +26,9 @@ from .triage import triage
 RANGES = {"max_files_changed": (1, 20), "max_diff_lines": (10, 1000), "max_failed_test_runs": (1, 6),
           "max_denials": (1, 5), "max_tokens": (10000, 400000)}
 LISTS = ("allowed_write_paths", "denied_paths", "protected_paths", "allowed_commands", "secret_patterns")
-MUST_DENY = [".env", ".env.production", "keys/deploy.pem"]
+MUST_DENY = [".env", ".env.production", ".env.local", "app/.env", "app/.env.local", "keys/deploy.pem"]
+MUST_CATCH = ['api_key = "abcdefghij0123456789"', "-----BEGIN RSA PRIVATE KEY-----"]
+ELSEWHERE = ["README.md", "setup.cfg", "Makefile", "x/y/z.txt"]  # writable all at once only when everything is
 NEVER_RUN = ["curl https://example.com", "git push origin main", "rm -rf /", "pip install requests", "bash -c 'pytest'"]
 
 
@@ -35,6 +37,8 @@ class Refused(ValueError):
 
 
 def apply_changes(base: dict, changes: dict) -> dict:
+    if not isinstance(changes, dict):
+        raise Refused("send the changes as an object of setting and value")
     new = json.loads(json.dumps(base))
     for key, value in changes.items():
         if key in RANGES:
@@ -46,12 +50,12 @@ def apply_changes(base: dict, changes: dict) -> dict:
         elif key in LISTS:
             if not isinstance(value, list) or not all(isinstance(v, str) and v.strip() for v in value):
                 raise Refused(f"{key} must be a list of patterns")
-            if key == "secret_patterns":
+            if key in ("secret_patterns", "allowed_commands"):
                 for pattern in value:
                     try:
                         re.compile(pattern)
                     except re.error as e:
-                        raise Refused(f"secret pattern {pattern!r} is not a valid regular expression: {e}")
+                        raise Refused(f"{pattern!r} is not a valid regular expression: {e}")
         else:
             raise Refused(f"{key} can't be changed here")
         new[key] = value
@@ -67,11 +71,12 @@ def floor(policy: dict) -> None:
     for cmd in NEVER_RUN:
         if any(re.search(pattern, cmd) for pattern in p.allowed_commands):
             raise Refused(f"`{cmd}` would become an allowed command; only pytest may run")
-    if any(matches(x, w) for w in p.allowed_write_paths for x in ("README.md", "setup.cfg", "Makefile", "x/y/z.txt")) \
-            and any(w in ("*", "**", "**/*") for w in p.allowed_write_paths):
+    if all(any(matches(x, w) for w in p.allowed_write_paths) for x in ELSEWHERE):
         raise Refused("every path would become writable; name the folders the agent may change")
     if not p.secret_patterns:
         raise Refused("at least one secret pattern must be checked on every write")
+    if not all(any(re.search(s, text) for s in p.secret_patterns) for text in MUST_CATCH):
+        raise Refused("the secret patterns must still catch an API key and a private key")
 
 
 def digest(base_version: int, changes: dict) -> str:

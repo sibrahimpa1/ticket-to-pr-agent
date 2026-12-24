@@ -55,6 +55,7 @@ class Store:
         self.db.row_factory = sqlite3.Row
         self.lock = threading.RLock()
         self._depth = 0
+        self._after = []
         if path != ":memory:":
             self.db.execute("PRAGMA journal_mode=WAL")  # the API reads while the worker writes
         self.migrate()
@@ -86,6 +87,7 @@ class Store:
     def tx(self):
         """All or nothing, and nobody else writes in between: the API and the worker are two processes on
         one database. Nested calls join the outer transaction."""
+        todo = []
         with self.lock:
             if self._depth == 0:
                 self.db.execute("BEGIN IMMEDIATE")
@@ -96,10 +98,22 @@ class Store:
                 self._depth -= 1
                 if self._depth == 0:
                     self.db.execute("ROLLBACK")
+                    self._after = []
                 raise
             self._depth -= 1
             if self._depth == 0:
                 self.db.execute("COMMIT")
+                todo, self._after = self._after, []
+        for fn in todo:
+            fn()
+
+    def after(self, fn):
+        """Call fn once the current transaction is saved; now, if there is none. A rollback forgets it."""
+        with self.lock:
+            if self._depth:
+                self._after.append(fn)
+                return
+        fn()
 
     def schema_version(self):
         return self.x("SELECT MAX(version) FROM schema_migrations").fetchone()[0]
@@ -129,17 +143,21 @@ class Store:
         row = self.x("SELECT * FROM records WHERE collection=? AND id=?", (collection, id)).fetchone()
         return None if row is None else dict(json.loads(row["data"]), _status=row["status"], _version=row["version"])
 
-    def list(self, collection, status=None, limit=500):
+    def list(self, collection, status=None, limit=None):
+        """Oldest first. With a limit, the newest ones."""
         q, a = "SELECT * FROM records WHERE collection=?", [collection]
         if status:
             q, a = q + " AND status=?", a + [status]
-        rows = self.x(q + " ORDER BY created_at, id LIMIT ?", a + [limit]).fetchall()
+        if limit is None:
+            rows = self.x(q + " ORDER BY created_at, id", a).fetchall()
+        else:
+            rows = self.x(q + " ORDER BY created_at DESC, id DESC LIMIT ?", a + [limit]).fetchall()[::-1]
         return [dict(json.loads(r["data"]), _status=r["status"], _version=r["version"]) for r in rows]
 
     def page(self, collection, status=None, where=None, offset=0, limit=25, newest_first=True):
         """One page of a collection, filtered by status and an optional predicate on the record.
         Returns {items, total, offset, limit, next}; next is the offset of the following page or None."""
-        rows = self.list(collection, status, limit=100000)
+        rows = self.list(collection, status)
         if where:
             rows = [r for r in rows if where(r)]
         if newest_first:

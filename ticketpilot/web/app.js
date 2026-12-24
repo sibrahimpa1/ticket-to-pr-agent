@@ -92,6 +92,7 @@ const Demo = {
       const settled = Review.settle(q.comments, n.since, n.evidence.alterations);
       Object.assign(q, n, {comments: settled, history: q.history, ejected: null, status: "ready", approvals: []});
       if (!V.runs.some(r => r.id === next.run.id)) V.runs.push(copy(next.run));
+      V.handoffs = V.handoffs.filter(h => h.issue !== issue || h.status !== "open");
       past(q, `round ${used + 2} from the agent, hidden test passed`);
       log("pr.revised", issue, {round: used + 1}, "agent");
     });
@@ -179,7 +180,7 @@ const http = async (method, path, body, tag) => {
   if (!r.ok) throw new No(typeof out.detail === "string" ? out.detail[0].toUpperCase() + out.detail.slice(1) + (/[.!?]$/.test(out.detail) ? "" : ".") : "That was refused.");
   return out;
 };
-async function sync() { V = await http("GET", "/api/state"); me = V.me; V.landed = []; watch(); }
+async function sync() { V = await http("GET", "/api/state"); me = V.me; V.landed = []; anchorDrafts(); watch(); }
 let timer = null;
 function watch() {  // while a job is under way, look again every three seconds
   clearTimeout(timer);
@@ -194,7 +195,11 @@ const Live = {
   order: async ids => { for (const i of ids.filter(x => !V.queue.includes(x))) await http("POST", "/api/queue", {issue: i}); return http("PUT", "/api/queue", {order: ids}); },
   run: () => http("POST", "/api/queue/run", {}),
   take: (i, note) => http("POST", `/api/handoffs/${encodeURIComponent(i)}/take`, {note}, V.handoffs.find(h => h.issue === i).version),
-  setting: (k, value) => http("PUT", "/api/settings/" + k, {value: V.ranges[k][0] === "str" ? value : Number(value)}),
+  setting: async (k, value) => {
+    const num = V.ranges[k][0] !== "str";
+    if (num && (String(value).trim() === "" || !isFinite(Number(value)))) throw new No(`${words(k)} needs a number.`);  // an emptied field is not a zero
+    return http("PUT", "/api/settings/" + k, {value: num ? Number(value) : value});
+  },
   job: (id, what) => http("POST", `/api/errors/${id}/${what}`, {}),
   preview: async changes => { ui.preview = Object.assign(await http("POST", "/api/policy/preview", {changes}), {changes}); },
   apply: token => http("POST", "/api/policy/apply", {token}),
@@ -206,12 +211,17 @@ async function act(action, args, message, undo) {
   try {
     await (DATA ? Demo : Live)[action](...args);
     if (!DATA) await sync();
-    toast(message, false, message && (DATA ? () => { V = before; } : undo));
+    // work under way finishes on its own; going back to a state in the middle of it would leave it there for good
+    const moving = DATA && (before.landing || before.prs.some(p => p.status === "revising"));
+    toast(message, false, message && !moving && (DATA ? () => { V = before; } : undo));
   } catch (e) {
     if (!(e instanceof No)) throw e;
     toast(e.message, true);
+    render();
+    return false;
   }
   render();
+  return true;
 }
 let clear = null;
 function toast(text, bad, undo) {
@@ -223,7 +233,26 @@ function toast(text, bad, undo) {
 
 
 // ------------------------------------------------------------------ what is open on screen
-const ui = {drafts: {}, compose: null, round: "all", q: "", group: "all", policy: null, preview: null, trial: {title: "Fetch rates with the carrier API key", body: "The rates client should use the API key so prices are live, not the fixed table.", labels: "feature"}};
+const ui = {drafts: {}, notes: {}, compose: null, round: "all", q: "", group: "all", policy: null, preview: null, trial: {title: "Fetch rates with the carrier API key", body: "The rates client should use the API key so prices are live, not the fixed table.", labels: "feature"}};
+
+
+// Comments not sent yet survive a reload. When the PR has a new version they move with their line.
+const KEEP = "patchbay-drafts";
+const keepDrafts = () => { try { sessionStorage.setItem(KEEP, JSON.stringify(ui.drafts)); } catch (e) { /* private mode: they last as long as the page */ } };
+function anchorDrafts() {
+  for (const id of Object.keys(ui.drafts)) {
+    const p = prOf(id), was = ui.drafts[id];
+    if (!p || p.status === "merged") { delete ui.drafts[id]; continue; }
+    ui.drafts[id] = was.map(d => {
+      if (d.run === p.run) return d;
+      const f = p.hunks.find(x => x.path === d.file), hits = f ? f.hunks.flatMap(h => h.lines).filter(l => l.text === d.quote && l.kind !== (d.side === "new" ? "-" : "+")) : [];
+      return hits.length === 1 && !d.case ? Object.assign({}, d, {line: hits[0][d.side], run: p.run}) : null;
+    }).filter(Boolean);
+    const gone = was.length - ui.drafts[id].length;
+    if (gone) toast(`${id} has a new version. ${plural(gone, "comment")} you had not sent ${gone === 1 ? "was" : "were"} on lines that changed.`, true);
+  }
+  keepDrafts();
+}
 
 
 // ------------------------------------------------------------------ parts
@@ -268,6 +297,7 @@ function paint(path, text) {
   }
   return out + esc(text.slice(at));
 }
+const atWork = p => ["revising", "checking", "needs_rebase"].includes(p.status);  // the agent has it
 const canComment = p => ["ready", "approved", "needs_changes"].includes(p.status) && !(queued(p) && V.landing);
 function diffPane(p) {
   const i = issueOf(p.issue), since = ui.round === "since" && p.since.length, files = since ? p.since : p.hunks;
@@ -283,7 +313,7 @@ function diffPane(p) {
     return `<div class="ln ${cls}"><span>${l.old || ""}</span>${num}<span class="k">${l.kind === " " ? "" : l.kind === "-" ? "−" : "+"}</span><code>${paint(f.path, l.text) || " "}</code></div>`
       + (cases.length ? `<div class="under miss"><div class="cap">${icon("circle-alert")}All tests still pass when this line reads</div>${cases.map(m => `<div class="row"><code>${paint(f.path, m.after)}</code>
           ${commentable && !drafts.some(d => d.case === m.after && d.line === no) ? `<button type="button" class="btn sm end" data-act="case" data-file="${esc(f.path)}" data-line="${no}" data-case="${esc(m.after)}">Ask for a test</button>` : ""}</div>`).join("")}</div>` : "")
-      + (since ? "" : open.filter(x => anchor(x) === at).map(x => `<div class="under"><div class="row">${avatar(x.by)}<b>${esc(name(x.by))}</b><span class="end">${x.status === "sent" ? badge("With the agent") : badge("Not addressed", "bad")}</span></div><p>${esc(x.text)}</p></div>`).join(""))
+      + (since ? "" : open.filter(x => anchor(x) === at).map(x => `<div class="under"><div class="row">${avatar(x.by)}<b>${esc(name(x.by))}</b><span class="end">${x.status === "sent" && atWork(p) ? badge("With the agent") : badge("Not addressed", "bad")}</span></div><p>${esc(x.text)}</p></div>`).join(""))
       + draftHere.map(([d, n]) => `<div class="under"><div class="row">${badge("Draft", "accent")}<button type="button" class="btn icon ghost end" data-act="undraft" data-n="${n}" aria-label="Remove this draft">${icon("trash-2")}</button></div><p>${esc(d.text)}</p></div>`).join("")
       + (commentable && c && c.issue === p.issue && anchor(c) === at ? `<form class="under" data-form="comment"><label for="say" class="cap">Comment on line ${no}</label><textarea class="field" id="say" maxlength="1000" required>${esc(c.text)}</textarea>
           <div class="row"><button type="submit" class="btn sm primary">Add comment</button><button type="button" class="btn sm ghost" data-act="nocompose">Cancel</button></div></form>` : "");
@@ -326,8 +356,8 @@ function infoPane(p) {
     ${e ? `<section class="card"><div class="card-head">${chip("flask-conical", "Checks")}</div><ul class="facts">${check(p.acceptance.passed, "Hidden test", p.acceptance.summary)}
       ${check(e.without_change === "fails", "New tests without the change", {fails: "Fail, as they should", passes: "Pass too", none: "No tests"}[e.without_change])}
       ${check(e.alterations.length ? caught === e.alterations.length : null, "Altered lines caught", e.alterations.length ? `${caught} of ${e.alterations.length}` : "Nothing to alter", ["circle-alert", "warn"])}</ul></section>` : ""}
-    ${p.comments.length ? `<section class="card"><div class="card-head">${chip("message-square", "Comments")}</div><ul class="log">${p.comments.map(c => `<li>${esc(c.text)}<small>${esc(name(c.by))}, ${{sent: "with the agent", addressed: "addressed in the next round", untouched: "not addressed", resolved: "resolved by " + esc(first(c.resolved_by || ""))}[c.status]}</small>
-      ${c.status === "untouched" ? `<button type="button" class="btn sm" style="margin-top:8px" data-act="resolve" data-id="${c.id}"${can("pr.review") ? "" : " disabled"}>Resolve</button>` : ""}</li>`).join("")}</ul></section>` : ""}
+    ${p.comments.length ? `<section class="card"><div class="card-head">${chip("message-square", "Comments")}</div><ul class="log">${p.comments.map(c => `<li>${esc(c.text)}<small>${esc(name(c.by))}, ${{sent: atWork(p) ? "with the agent" : "not addressed", addressed: "addressed in the next round", untouched: "not addressed", resolved: "resolved by " + esc(first(c.resolved_by || ""))}[c.status]}</small>
+      ${c.status === "untouched" || (c.status === "sent" && !atWork(p)) ? `<button type="button" class="btn sm" style="margin-top:8px" data-act="resolve" data-id="${c.id}"${can("pr.review") ? "" : " disabled"}>Resolve</button>` : ""}</li>`).join("")}</ul></section>` : ""}
     <section class="card"><details><summary>History</summary><ul class="log">${p.history.slice().reverse().map(h => `<li>${esc(up1(h.what))}<small>${esc(h.at)}</small></li>`).join("")}</ul></details>
       <p style="margin-top:12px"><a href="#tickets/${p.issue}">Every step of the run</a></p></section></aside>`;
 }
@@ -389,7 +419,7 @@ function ticket(id) {
       <section class="card">${runs.length > 1 ? `<div class="seg" role="group" aria-label="Runs" style="margin-bottom:16px">${runs.map(r => `<button type="button" data-act="showrun" data-id="${esc(r.id)}" aria-pressed="${r === run}">${r.mode === "revise" ? "Round " + (r.round + 1) : r.mode === "rebase" ? "Redone on " + esc(r.base) : "Run " + r.n}</button>`).join("")}</div>` : ""}
       ${run ? `<div class="card-head">${chip("bot", "Sample session")}<span class="small muted">${esc(run.at)}, main <span class="mono small">${esc(run.base)}</span>, ${money(run.cost, 3)}</span><span class="end">${badge(...(OUT[run.outcome] || [run.outcome]))}</span></div><div class="steps">${steps}</div>` : empty("bot", "The agent has not run on this ticket.")}</section></div>
     <div class="stack wide">${h ? (h.taken_by ? `<section class="card"><div class="row" style="gap:12px;margin-bottom:10px">${avatar(h.taken_by)}<h2>Taken by ${esc(name(h.taken_by))}</h2></div><p class="muted">${esc(up1(h.reason))}</p>${h.note ? `<p class="well" style="margin-top:12px">${esc(h.note)}</p>` : ""}</section>`
-      : `<section class="card"><div class="row" style="gap:12px;margin-bottom:10px">${tile("hand", "warn")}<h2>Needs a person</h2></div><p class="muted">${esc(up1(h.reason))}</p><form data-form="take" data-id="${id}" style="margin-top:14px"><label for="note" class="lb">Note</label><textarea class="field" id="note" maxlength="2000"></textarea><button type="submit" class="btn primary full" style="margin-top:12px"${can("handoff.take") ? "" : " disabled"}>Take it over</button></form></section>`) : ""}
+      : `<section class="card"><div class="row" style="gap:12px;margin-bottom:10px">${tile("hand", "warn")}<h2>Needs a person</h2></div><p class="muted">${esc(up1(h.reason))}</p><form data-form="take" data-id="${id}" style="margin-top:14px"><label for="note" class="lb">Note</label><textarea class="field" id="note" data-note="${id}" maxlength="2000">${esc(ui.notes[id] || "")}</textarea><button type="submit" class="btn primary full" style="margin-top:12px"${can("handoff.take") ? "" : " disabled"}>Take it over</button></form></section>`) : ""}
       ${p ? `<section class="card"><div class="card-head">${chip("git-pull-request", "PR " + p.number)}<span class="end">${status(says(p))}</span></div>${p.status === "merged" ? "" : `<a class="btn full" style="margin-bottom:16px" href="#review/${id}">Review it${icon("arrow-right")}</a>`}<ul class="log">${p.history.map(x => `<li>${esc(up1(x.what))}<small>${esc(x.at)}</small></li>`).join("")}</ul></section>` : ""}
       ${t ? `<section class="card"><div class="card-head">${chip("funnel", "Triage")}<span class="end">${decided(t.decision)}</span></div><p class="muted">${esc(up1(t.reason))}.</p>${t.needs ? `<p class="well" style="margin-top:12px">${esc(t.needs)}</p>` : ""}</section>` : ""}</div></div>`;
 }
@@ -407,7 +437,7 @@ function triageView() {
 
 // ------------------------------------------------------------------ policy
 const words = k => ({max_failed_test_runs: "Failed test runs before it stops", max_denials: "Blocked actions before it stops", max_files_changed: "Files per change", max_diff_lines: "Lines per change", allowed_write_paths: "Paths it may write",
-  protected_paths: "Paths it may only read", denied_paths: "Paths it may never open", allowed_commands: "Commands it may run", daily_budget: "Daily budget", run_estimate: "Estimate per run", run_hour: "Hour the budget resets", alert_channel: "Slack channel",
+  protected_paths: "Paths it may only read", denied_paths: "Paths it may never open", allowed_commands: "Commands it may run", daily_budget: "Daily budget", run_estimate: "Estimate per run", run_hour: "Hour waiting runs start", alert_channel: "Slack channel",
   label: "Label that starts the agent", issue_prefix: "Ticket prefix", webhook_url: "Webhook address", rate_per_minute: "API calls per minute", digest_weekday: "Report day", digest_hour: "Report hour"}[k] || k.replace(/_/g, " "));
 const PRESETS = {ci: ["Let it change CI", {protected_paths: ["pyproject.toml", "requirements*.txt"], allowed_write_paths: ["src/**", "tests/**", "docs/**", ".github/**"]}], tight: ["Stop after 1 failed run", {max_failed_test_runs: 1}],
   loose: ["Allow 4 failed runs", {max_failed_test_runs: 4}], env: ["Let it read .env", {denied_paths: ["**/*.pem"]}], any: ["Allow any command", {allowed_commands: [".*"]}]};
@@ -531,7 +561,7 @@ function report(arg) {
 }
 
 // ------------------------------------------------------------------ settings
-const JOBS = {"agent.run": "Agent run", "webhook.send": "Webhook", notify: "Slack message", "pr.open": "Open the PR", "acceptance.run": "Hidden test", "pr.merge": "Merge", "pr.recheck": "Check on new main", "digest.weekly": "Weekly report", "queue.run": "Queue"};
+const JOBS = {"agent.run": "Agent run", "webhook.send": "Webhook", notify: "Slack message", "pr.open": "Open the PR", "acceptance.run": "Hidden test", "pr.merge": "Merge", "pr.recheck": "Check on new main", "digest.weekly": "Weekly report", "github.call": "Tell GitHub", "queue.run": "Queue"};
 const PERMS = {"issue.queue": "Run a ticket again", "pr.approve": "Approve a PR", "pr.merge": "Queue and merge", "pr.review": "Comment and ask for changes", "handoff.take": "Take over a ticket", "budget.set": "Set the budget", "errors.manage": "Retry failed jobs", "settings.edit": "Change settings",
   "worker.run": "Run the worker", "keys.manage": "Manage API keys", "policy.preview": "Preview a policy", "policy.apply": "Apply a policy", read: "Read everything"};
 const SETTINGS_TABS = [["settings", "General"], ["settings/jobs", "Jobs"], ["settings/access", "Access"], ["settings/audit", "Audit"], ["settings/setup", "Claude Code"]];
@@ -564,7 +594,9 @@ const MOVED = {bay: a => a ? "tickets/" + a : "review", start: () => "review", r
   setup: a => a ? "settings/setup/" + encodeURIComponent(a) : "settings/setup", admin: () => "settings"};
 let shown = null;
 function route() {
-  const h = decodeURIComponent(location.hash.slice(1)), n = h.indexOf("/"), view = n < 0 ? h : h.slice(0, n), arg = n < 0 ? "" : h.slice(n + 1);
+  let h = location.hash.slice(1);
+  try { h = decodeURIComponent(h); } catch (e) { h = ""; }  // a cut-off address
+  const n = h.indexOf("/"), view = n < 0 ? h : h.slice(0, n), arg = n < 0 ? "" : h.slice(n + 1);
   if (MOVED[view]) { history.replaceState(null, "", "#" + MOVED[view](arg)); return route(); }
   const k = KEYS.find(x => x[0] === view) || KEYS[0];
   return [k, arg];
@@ -577,6 +609,7 @@ function render() {
   document.querySelectorAll(".src").forEach(x => { x.textContent = DATA ? "Demo data" : ""; });
   if (!V) return signin();
   const [k, arg] = route(), app = $("app"), el = document.activeElement, id = el && app.contains(el) ? el.id : "", key = el && el.dataset && el.dataset.act ? `[data-act="${el.dataset.act}"]` + ["file", "line", "side", "id", "round"].filter(x => el.dataset[x]).map(x => `[data-${x}="${CSS.escape(el.dataset[x])}"]`).join("") : "";
+  const typed = el && el.dataset && el.dataset.s && el.tagName === "INPUT" ? el.value : null;
   const range = el && el.tagName === "TEXTAREA" ? [el.selectionStart, el.selectionEnd] : null, scroll = document.querySelector(".runs") && document.querySelector(".runs").scrollLeft;
   $("nav").innerHTML = KEYS.map(([h, l, , n, ic]) => { const c = n ? n() : 0; return `<a href="#${h}"${h === k[0] ? ' aria-current="page"' : ""}><span class="ico">${icon(ic)}</span>${l}${c ? `<span class="count">${c}</span>` : ""}</a>`; }).join("");
   app.innerHTML = k[2](arg);
@@ -584,6 +617,7 @@ function render() {
   if (scroll && document.querySelector(".runs")) document.querySelector(".runs").scrollLeft = scroll;
   const here = k[0] + "/" + arg, back = (id && $(id)) || (key && app.querySelector(key));
   if (shown !== null && shown !== here) { window.scrollTo(0, 0); if (!back) app.focus({preventScroll: true}); }
+  if (back && typed !== null) back.value = typed;  // a refresh does not take away what is being typed
   if (back) { back.focus({preventScroll: true}); if (range && back.setSelectionRange) back.setSelectionRange(...range); }
   shown = here;
 }
@@ -591,7 +625,7 @@ addEventListener("hashchange", () => { ui.compose = null; ui.round = "all"; rend
 
 // ------------------------------------------------------------------ events
 const compose = (file, side, line, text, cs) => { ui.compose = {issue: chosen, file, side, line, text: text || "", case: cs || null}; render(); $("say").focus(); };
-const addDraft = d => { (ui.drafts[chosen] = ui.drafts[chosen] || []).push(d); };
+const addDraft = d => { (ui.drafts[chosen] = ui.drafts[chosen] || []).push(Object.assign({run: prOf(chosen).run, quote: quote(chosen, d.file, d.side, d.line)}, d)); keepDrafts(); };
 const swap = (id, by) => { const q = V.queue.slice(), n = q.indexOf(id); [q[n], q[n + by]] = [q[n + by], q[n]]; return q; };
 const reorder = (ids, text) => { const was = V.queue.slice(); return act("order", [ids], text, () => Live.order(was)); };
 const ACTS = {
@@ -602,9 +636,17 @@ const ACTS = {
   case: d => { addDraft({file: d.file, side: "new", line: +d.line, case: d.case, text: `Add a test that fails when this line reads: ${d.case}`}); render(); },
   clash: () => { const p = prOf(chosen), f = p.hunks.find(x => !x.path.startsWith("tests/")), l = f.hunks[0].lines.find(x => x.kind === "+"), e = p.ejected;
     compose(f.path, "new", l.new, `${e.with ? "Fails together with " + e.with : "Fails on main"}. ${e.failed[0] ? e.failed[0].test.split("::").pop() + ": " + e.failed[0].why : ""}`); },
-  undraft: d => { ui.drafts[chosen].splice(+d.n, 1); render(); },
+  undraft: d => { ui.drafts[chosen].splice(+d.n, 1); keepDrafts(); render(); },
   round: d => { ui.round = d.round; render(); },
-  send: () => { const id = chosen, sent = ui.drafts[id]; ui.drafts[id] = []; ui.compose = null; ui.round = "all"; act("changes", [id, sent.map(({file, side, line, case: c, text}) => Object.assign({file, side, line, text, case: c}, DATA ? {quote: quote(id, file, side, line)} : {}))], ""); },
+  send: async () => {
+    const id = chosen, sent = ui.drafts[id];
+    if (!sent || !sent.length) return;
+    ui.drafts[id] = []; ui.compose = null; ui.round = "all";
+    const ok = await act("changes", [id, sent.map(({file, side, line, case: c, text, quote: q}) => Object.assign({file, side, line, text, case: c}, DATA ? {quote: q} : {}))], "");
+    if (!ok) { ui.drafts[id] = sent.concat(ui.drafts[id] || []); if (V) anchorDrafts(); }  // not sent: nothing written is lost
+    keepDrafts();
+    render();
+  },
   approve: () => { const id = chosen; act("approve", [id], `Approved ${id}`, () => Live.withdraw(id)); },
   withdraw: () => { const id = chosen; act("withdraw", [id], `Approval of ${id} withdrawn`, () => Live.approve(id)); },
   resolve: d => act("resolve", [chosen, +d.id], "Comment resolved"),
@@ -640,6 +682,7 @@ document.addEventListener("submit", e => {
 document.addEventListener("input", e => {
   const t = e.target;
   if (t.id === "say") ui.compose.text = t.value;
+  else if (t.id === "note") ui.notes[t.dataset.note] = t.value;
   else if (t.id === "q") { ui.q = t.value; $("rows").innerHTML = ticketRows(); }
   else if (["tt", "tb", "tl"].includes(t.id)) { ui.trial = {title: $("tt").value, body: $("tb").value, labels: $("tl").value}; $("tres").innerHTML = tryTriage(); }
   else if (t.dataset.k) { draft()[t.dataset.k] = +t.value; $("v-" + t.dataset.k).textContent = t.value; $("labres").innerHTML = policyResult(); }
@@ -658,6 +701,7 @@ document.addEventListener("keydown", e => {
   }
 });
 
-if (V) { V.landed = []; render(); }
+try { ui.drafts = JSON.parse(sessionStorage.getItem(KEEP)) || {}; } catch (e) { ui.drafts = {}; }
+if (V) { V.landed = []; anchorDrafts(); render(); }
 else if (sessionStorage.getItem("patchbay-key")) { $("app").innerHTML = `<section class="card">${empty("loader", "Loading")}</section>`; sync().then(render, e => { toast(e.message, true); render(); }); }
 else render();

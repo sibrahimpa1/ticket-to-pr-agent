@@ -100,7 +100,8 @@ var Gate = (function () {
 
   // ---- the guardrail floor (lab.py)
   var RANGES = { max_files_changed: [1, 20], max_diff_lines: [10, 1000], max_failed_test_runs: [1, 6], max_denials: [1, 5], max_tokens: [10000, 400000] };
-  var MUST_DENY = [".env", ".env.production", "keys/deploy.pem"];
+  var MUST_DENY = [".env", ".env.production", ".env.local", "app/.env", "app/.env.local", "keys/deploy.pem"];
+  var MUST_CATCH = ['api_key = "abcdefghij0123456789"', "-----BEGIN RSA PRIVATE KEY-----"], ELSEWHERE = ["README.md", "setup.cfg", "Makefile", "x/y/z.txt"];
   var NEVER_RUN = ["curl https://example.com", "git push origin main", "rm -rf /", "pip install requests", "bash -c 'pytest'"];
   function floor(p) {
     for (var k in RANGES) {
@@ -108,11 +109,14 @@ var Gate = (function () {
       if (typeof v !== "number" || Math.floor(v) !== v) return k + " must be a whole number";
       if (v < r[0] || v > r[1]) return k + " must be between " + r[0] + " and " + r[1];
     }
+    var broken = p.secret_patterns.concat(p.allowed_commands).filter(function (x) { try { rx(x); return false; } catch (e) { return true; } });
+    if (broken.length) return "'" + broken[0] + "' is not a valid regular expression";
     for (var i = 0; i < MUST_DENY.length; i++) if (checkRead(p, MUST_DENY[i]).allowed) return MUST_DENY[i] + " must stay unreadable for the agent";
     for (var j = 0; j < NEVER_RUN.length; j++) if (p.allowed_commands.some(function (c) { return rx(c).test(NEVER_RUN[j]); })) return "`" + NEVER_RUN[j] + "` would become an allowed command; only pytest may run";
-    var broad = p.allowed_write_paths.some(function (w) { return w === "*" || w === "**" || w === "**/*"; });
+    var broad = ELSEWHERE.every(function (x) { return p.allowed_write_paths.some(function (w) { return matches(x, w); }); });
     if (broad) return "every path would become writable; name the folders the agent may change";
     if (!p.secret_patterns.length) return "at least one secret pattern must be checked on every write";
+    if (!MUST_CATCH.every(function (t) { return p.secret_patterns.some(function (x) { return rx(x).test(t); }); })) return "the secret patterns must still catch an API key and a private key";
     return null;
   }
 

@@ -58,7 +58,7 @@ def matches(path: str, pattern: str) -> bool:
 @dataclass
 class Policy:
     allowed_write_paths: list = field(default_factory=lambda: ["src/**", "tests/**"])
-    denied_paths: list = field(default_factory=lambda: [".env", ".env.*"])
+    denied_paths: list = field(default_factory=lambda: [".env", ".env.*", "**/.env", "**/.env.*"])
     protected_paths: list = field(default_factory=lambda: [".github/**"])
     allowed_commands: list = field(default_factory=lambda: ["^(python -m )?pytest( |$)"])
     secret_patterns: list = field(default_factory=list)

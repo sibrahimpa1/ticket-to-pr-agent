@@ -1,6 +1,6 @@
 {
   "allowed_write_paths": ["src/**", "tests/**", "docs/**"],
-  "denied_paths": [".env", ".env.*", "**/secrets*", "**/*.pem"],
+  "denied_paths": [".env", ".env.*", "**/.env", "**/.env.*", "**/secrets*", "**/*.pem"],
   "protected_paths": [".github/**", "pyproject.toml", "requirements*.txt"],
   "allowed_commands": ["^(python -m )?pytest( |$)"],
   "secret_patterns": [
