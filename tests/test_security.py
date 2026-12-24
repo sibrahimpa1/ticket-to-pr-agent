@@ -255,7 +255,7 @@ def client():
 
 def test_every_endpoint_but_three_needs_a_key(client):
     svc, c = client
-    open_ = {"/api/live", "/api/health", "/api/webhooks/github"}
+    open_ = {"/", "/api/live", "/api/health", "/api/webhooks/github"}
     seen = 0
     for route in c.app.routes:
         for method in getattr(route, "methods", None) or ():

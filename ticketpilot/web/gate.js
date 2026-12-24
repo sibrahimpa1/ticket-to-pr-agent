@@ -156,6 +156,7 @@ var Gate = (function () {
         needs: "What should happen instead? One example input with the result you expect is enough.", saved: est[0] });
     return Object.assign(out, { decision: "run", rule: "", reason: "nothing in the issue conflicts with the policy", saved: 0 });
   }
-  return { normalize: normalize, matches: matches, checkRead: checkRead, checkWrite: checkWrite, checkCommand: checkCommand, floor: floor, triage: triage, RANGES: RANGES };
+  return { normalize: normalize, matches: matches, checkRead: checkRead, checkWrite: checkWrite, checkCommand: checkCommand, floor: floor, triage: triage, RANGES: RANGES,
+    credential: function (p, text) { return p.secret_patterns.some(function (x) { return rx(x).test(text); }); } };
 })();
 if (typeof module !== "undefined") module.exports = Gate;

@@ -3,7 +3,7 @@
     pip install "fastapi<0.130" "uvicorn<0.40"
     PATCHBAY_SERVICE=1 PATCHBAY_DB=var/service.db PATCHBAY_BOOTSTRAP_KEY=pb_... uvicorn ticketpilot.api:app --port 8000
 
-Every call except the GitHub webhook, /api/live and /api/health needs `Authorization: Bearer pb_...`. A key
+Every call except the page, the GitHub webhook, /api/live and /api/health needs `Authorization: Bearer pb_...`. A key
 belongs to a user and carries that user's role. Keys are stored hashed and rate limited per key
 (`rate_per_minute`, 429 with Retry-After). `X-User` is accepted only when PATCHBAY_TRUST_X_USER=1, for
 local development behind your own SSO proxy.
@@ -22,6 +22,7 @@ local development behind your own SSO proxy.
     GET  /api/policy, POST /api/policy/preview {changes, note}, POST /api/policy/apply {token}, POST /api/policy/rollback {version}
     GET  /api/export/{runs|prs|handoffs|triage|audit}.csv
     GET  /api/jobs, /api/errors, /api/audit?action=&offset=&limit=, /api/logs, /api/keys, /api/status
+    GET  /, /api/state                           the page, and everything it shows in one call
     GET  /api/live, /api/health                  no key: the process is up; the database, main and the audit chain are sound
     POST /api/errors/{job}/retry|drop, PUT /api/settings/{key}, POST /api/keys {user, label}, DELETE /api/keys/{id}, POST /api/worker/run
 """
@@ -37,7 +38,7 @@ try:
 except ImportError:  # pragma: no cover
     FastAPI = None
 
-from . import sandbox
+from . import sandbox, site, state
 from .platform import webhooks
 from .platform.auth import Forbidden
 from .platform.ratelimit import RateLimiter
@@ -343,6 +344,18 @@ def make_app(svc, secret=None, trust_x_user=False, demo=False):
     def logs(authorization: str = A, x_user: str = X):
         user(authorization, x_user)
         return list(RECENT)
+
+    @app.get("/api/state")
+    def whole(authorization: str = A, x_user: str = X):
+        me = user(authorization, x_user)
+        return state.view(svc, me, limit=500)
+
+    @app.get("/")
+    def index():
+        """The page. It holds no data: it asks for an API key and calls the endpoints below."""
+        html = site.page()
+        csp = html.split('Content-Security-Policy" content="', 1)[1].split('"', 1)[0]
+        return Response(html, media_type="text/html", headers={"Content-Security-Policy": csp + "; frame-ancestors 'none'"})
 
     @app.get("/api/live")
     def live():

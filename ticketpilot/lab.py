@@ -1,6 +1,6 @@
 """Policy lab: see what a guardrail change would do before it goes live.
 
-A proposed change is checked against a floor that no change may cross, then every recorded session
+A proposed change is checked against a floor that no change may cross, then every sample session
 is replayed under the proposed policy with the real agent loop, the real test runs and the hidden
 acceptance tests. The result per ticket says which verdicts flip, what the cost does and whether
 triage would route an issue differently. Code decides all of it; nothing is estimated.

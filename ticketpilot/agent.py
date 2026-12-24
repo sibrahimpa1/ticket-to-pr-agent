@@ -17,7 +17,7 @@ from .workspace import Workspace
 
 
 class ReplayModel:
-    """Replays a recorded session of model tool calls, so the demo and CI need no API key."""
+    """Replays a sample session of model tool calls, so the demo and CI need no API key."""
 
     name = "replay"
 

@@ -5,6 +5,7 @@
   python -m ticketpilot run SC-102           offline: show one run step by step
   python -m ticketpilot live SC-101          live: Claude Agent SDK (needs ANTHROPIC_API_KEY)
   python -m ticketpilot eval                 triage eval on held-back issues with planted traps
+  python -m ticketpilot seed                 fill an empty PATCHBAY_DB with the demo data and print a key for it
   python -m ticketpilot worker               run due jobs and the weekly digest against PATCHBAY_DB, every few seconds
 """
 from __future__ import annotations
@@ -91,6 +92,28 @@ def cmd_eval(args) -> int:
     return 0 if r["passed"] == r["total"] else 1
 
 
+def cmd_seed(args) -> int:
+    import os
+    from .platform.store import Store
+    from .service import demo_review
+    path = Path(os.environ.get("PATCHBAY_DB", "var/service.db"))
+    if path.exists():
+        print(f"{path} exists already; seed only fills a new database", file=sys.stderr)
+        return 2
+    svc = demo_review()
+    try:
+        for k in svc.keys.list():  # the demo's keys are in the source
+            svc.keys.revoke(k["id"], "system")
+        key = svc.keys.issue("dana", "seed", actor="system")["token"]
+        store = Store(str(path))
+        svc.s.db.backup(store.db)
+        store.db.close()
+    finally:
+        svc.close()
+    print(f"Demo data written to {path}. Key for Dana, the tech lead:\n{key}")
+    return 0
+
+
 def cmd_worker(args) -> int:
     """Until SIGTERM or Ctrl-C. A stop signal lets the job in hand finish; the rest stays queued."""
     import logging
@@ -136,11 +159,12 @@ def main(argv=None) -> int:
     lv.add_argument("--out", default="out")
     lv.add_argument("--model", default=None)
     sub.add_parser("eval")
+    sub.add_parser("seed")
     w = sub.add_parser("worker")
     w.add_argument("--interval", type=float, default=5.0)
     w.add_argument("--once", action="store_true")
     args = p.parse_args(argv)
-    return {"demo": cmd_demo, "run": cmd_run, "live": cmd_live, "eval": cmd_eval, "worker": cmd_worker}[args.cmd](args)
+    return {"demo": cmd_demo, "run": cmd_run, "live": cmd_live, "eval": cmd_eval, "seed": cmd_seed, "worker": cmd_worker}[args.cmd](args)
 
 
 if __name__ == "__main__":

@@ -22,7 +22,7 @@ Round 2 adds:
   issue and waits for the reporter's edit. Runs are budgeted on a per-issue estimate from past runs.
 - Main is a journal of merges in the database, replayed on start, so a restart keeps main, PR bases and
   re-checks. A test runner that can't run is retried as a job and never counted against the agent.
-- The policy is versioned. A change is previewed in the policy lab (every recorded session replayed
+- The policy is versioned. A change is previewed in the policy lab (every sample session replayed
   under it) and applied with the preview's token by the tech lead; rollback makes a new version.
 - Signed outgoing webhooks, a weekly digest, settings with ranges, If-Match on review actions.
 """
@@ -391,7 +391,7 @@ class Service:
         for name in [issue] + [f"{issue}.r{n}" for n in range(1, rounds + 1)]:
             rec = self.root / "recordings" / f"{name}.json"
             if not rec.exists():
-                raise Permanent(f"no recorded session for {name}: the offline demo replays sample sessions; live mode needs ANTHROPIC_API_KEY")
+                raise Permanent(f"no sample session for {name}: the offline demo replays sample sessions; live mode needs ANTHROPIC_API_KEY")
             steps = [x for x in steps if x["tool"] != "open_pr"] + json.loads(rec.read_text())["steps"]
         return steps
 
@@ -912,7 +912,7 @@ class Service:
         return self._baseline[v["version"]]
 
     def preview_policy(self, user, changes, note=""):
-        """Replay every recorded session under the proposed policy. Returns the what-if and a token
+        """Replay every sample session under the proposed policy. Returns the what-if and a token
         that applies exactly this change to exactly this version."""
         u = self._require(user, "policy.preview")
         base = self.active_policy()
