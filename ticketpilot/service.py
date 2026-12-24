@@ -833,7 +833,7 @@ class Service:
             self._refuse(user, "pr.merge", f"{', '.join(sorted(busy))} is merging or being re-checked; {issue} waits for the new main")
         main = self.sync_main()
         if (pr.get("acceptance") or {}).get("base") != main:  # a merge of other files did not check this one again
-            self.jobs.enqueue("pr.recheck", {"issue": issue, "main": main, "after": self.merges[-1]["issue"]}, key=f"recheck:{issue}:{main}")
+            self.jobs.enqueue("pr.recheck", {"issue": issue, "main": main, "after": self.merges[-1]["issue"] if self.merges else "a new base"}, key=f"recheck:{issue}:{main}")
             self._refuse(user, "pr.merge", f"main has moved since {issue} was checked; wait for the re-check on the new main")
         n = self.s.x("SELECT COUNT(*) FROM jobs WHERE kind='pr.merge'").fetchone()[0]  # a merge that gave up may be started again
         r = self.jobs.enqueue("pr.merge", {"issue": issue, "by": user}, key=f"merge:{issue}:{n + 1}")

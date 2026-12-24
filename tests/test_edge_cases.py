@@ -230,6 +230,16 @@ def test_an_approved_pr_can_be_merged_after_an_unrelated_merge(svc):
     assert svc.pr("SC-112")["status"] == "merged"
 
 
+def test_a_new_base_repo_asks_for_a_check_before_the_first_merge(svc):
+    svc.s.x("DELETE FROM records WHERE collection='merges'")  # nothing merged yet, but main is not the one that was checked
+    svc._rebuild_main()
+    pr = svc.pr("SC-107")
+    svc._save_pr(dict(pr, acceptance=dict(pr["acceptance"], base="0ldma1n")))
+    with pytest.raises(Forbidden):
+        svc.merge("dana", "SC-107")
+    assert jobs(svc, "pr.recheck")[0]["payload"]["issue"] == "SC-107"
+
+
 def test_a_check_counts_for_the_main_it_ran_on(svc):
     svc.jobs.enqueue("pr.recheck", {"issue": "SC-111", "main": "0ldma1n", "after": "SC-103"}, key="recheck:late")
     svc.jobs.run_due(limit=1)
