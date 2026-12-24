@@ -87,7 +87,7 @@ def test_vague_issue_gets_a_question_and_reruns_triage_when_edited():
     assert r["status"] == "queued"
     until(T0 + 300)
     dead = svc.jobs.list("dead")
-    assert dead and "no recorded session for SC-120" in dead[0]["last_error"]  # offline: only seeded issues have recordings
+    assert dead and "no sample session for SC-120" in dead[0]["last_error"]  # offline: only seeded issues have recordings
     svc.close()
 
 
